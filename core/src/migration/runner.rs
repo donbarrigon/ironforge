@@ -1,4 +1,5 @@
-//! `Migrator`: ejecuta, revierte y lista migraciones, y aplica cada `Schema` en Mongo.
+//! `Migrator`: ejecuta, revierte y lista migraciones, aplica cada `Schema` en
+//! Mongo y corre los seeds.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -14,9 +15,10 @@ use serde_json::json;
 use super::blueprint::Blueprint;
 use super::index::IndexDef;
 use super::migration::DynMigration;
-use super::models::{MigrationRecord, SchemaOpKind, SchemaVersion};
+use super::models::{MigrationRecord, SchemaOpKind, SchemaVersion, SeedRecord, SeedResult};
 use super::resolve::{Mode, State, resolve};
 use super::schema::{Schema, SchemaOp};
+use super::seeder::DynSeeder;
 use super::validation::{ValidationCfg, ValidationState, resolve_validation};
 use crate::db::mongo_model::ODModel;
 use crate::db::mongo_odm::{ODMongo, odm};
@@ -38,41 +40,50 @@ pub struct MigrationStatus {
     pub in_code: bool,
 }
 
-/// Ejecuta las migraciones de la app. Requiere `ODMongo::init()` antes.
+/// Estado de un seed para `status`.
+#[derive(Debug, Clone)]
+pub struct SeederStatus {
+    pub seed_id: String,
+    /// `None` si nunca ha corrido.
+    pub status: Option<SeedResult>,
+    pub error: Option<String>,
+    pub attempts: i64,
+    pub only_dev: bool,
+    /// false = está registrado en la base pero no en la lista de la app.
+    pub in_code: bool,
+}
+
+/// Ejecuta las migraciones y seeds de la app. Requiere `ODMongo::init()` antes.
 pub struct Migrator {
     migrations: Vec<Box<dyn DynMigration>>,
+    seeds: Vec<Box<dyn DynSeeder>>,
     odm: &'static ODMongo,
 }
 
 impl Migrator {
-    /// Valida la lista (formato de ids, duplicados) y crea las colecciones del
-    /// sistema con sus índices si no existen.
-    pub async fn new(mut migrations: Vec<Box<dyn DynMigration>>) -> Result<Self, ForgeError> {
+    /// Valida las listas (formato de ids, duplicados) y crea las colecciones
+    /// del sistema con sus índices si no existen.
+    pub async fn new(
+        mut migrations: Vec<Box<dyn DynMigration>>,
+        mut seeds: Vec<Box<dyn DynSeeder>>,
+    ) -> Result<Self, ForgeError> {
         migrations.sort_by(|a, b| a.id().cmp(b.id()));
+        seeds.sort_by(|a, b| a.id().cmp(b.id()));
 
-        let mut errs = Vec::new();
-        for pair in migrations.windows(2) {
-            if pair[0].id() == pair[1].id() {
-                errs.push(format!("migration_id duplicado: [{}]", pair[0].id()));
-            }
-        }
+        let mut errs = check_ids("migration_id", migrations.iter().map(|m| m.id()), "create_users");
         for m in &migrations {
-            if !valid_id(m.id()) {
-                errs.push(format!(
-                    "migration_id inválido: [{}], formato yymmdd_hhNN_nombre (ej. 261122_1401_create_users)",
-                    m.id()
-                ));
-            }
             if m.collection().is_empty() {
                 errs.push(format!("[{}]: coll_name() vacío", m.id()));
             }
         }
+        errs.extend(check_ids("seed_id", seeds.iter().map(|s| s.id()), "users_admin"));
         if !errs.is_empty() {
             return Err(ForgeError::bad_request().message(errs.join("\n")));
         }
 
         let migrator = Self {
             migrations,
+            seeds,
             odm: odm()?,
         };
         migrator.ensure_system().await?;
@@ -98,9 +109,67 @@ impl Migrator {
         self.with_lock(self.do_rollback(Some(usize::MAX))).await
     }
 
-    /// Borra todas las colecciones de la base y ejecuta todas las migraciones.
-    pub async fn fresh(&self) -> Result<usize, ForgeError> {
-        self.with_lock(self.do_fresh()).await
+    /// Borra todas las colecciones de la base (también el registro de seeds) y
+    /// ejecuta todas las migraciones; con `seed` corre después los seeds.
+    pub async fn fresh(&self, seed: bool) -> Result<usize, ForgeError> {
+        self.with_lock(async {
+            let n = self.do_fresh().await?;
+            if seed {
+                self.do_seed(None).await?;
+            }
+            Ok(n)
+        })
+        .await
+    }
+
+    /// `migrate` + `seed` con un solo lock. Devuelve cuántas migraciones corrió.
+    pub async fn migrate_and_seed(&self) -> Result<usize, ForgeError> {
+        self.with_lock(async {
+            let n = self.do_migrate().await?;
+            self.do_seed(None).await?;
+            Ok(n)
+        })
+        .await
+    }
+
+    /// `None`: corre los seeds que no han terminado bien (nuevos o con `error`).
+    /// `Some(id)`: corre solo ese, aunque ya esté `ok`. Con `app.debug: false`
+    /// se saltan los `is_only_dev()`. Devuelve cuántos corrió.
+    pub async fn seed(&self, only: Option<&str>) -> Result<usize, ForgeError> {
+        self.with_lock(self.do_seed(only)).await
+    }
+
+    pub async fn seed_status(&self) -> Result<Vec<SeederStatus>, ForgeError> {
+        let records = self.seed_records().await?;
+        let mut out: Vec<SeederStatus> = self
+            .seeds
+            .iter()
+            .map(|s| {
+                let r = records.iter().find(|r| r.seed_id == s.id());
+                SeederStatus {
+                    seed_id: s.id().to_string(),
+                    status: r.map(|r| r.status),
+                    error: r.and_then(|r| r.error.clone()),
+                    attempts: r.map_or(0, |r| r.attempts),
+                    only_dev: s.only_dev(),
+                    in_code: true,
+                }
+            })
+            .collect();
+        for r in &records {
+            if !self.seeds.iter().any(|s| s.id() == r.seed_id) {
+                out.push(SeederStatus {
+                    seed_id: r.seed_id.clone(),
+                    status: Some(r.status),
+                    error: r.error.clone(),
+                    attempts: r.attempts,
+                    only_dev: false,
+                    in_code: false,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.seed_id.cmp(&b.seed_id));
+        Ok(out)
     }
 
     pub async fn status(&self) -> Result<Vec<MigrationStatus>, ForgeError> {
@@ -286,6 +355,114 @@ impl Migrator {
         }
         self.ensure_system().await?;
         self.do_migrate().await
+    }
+
+    // ============================================================
+    // SEEDS
+    // ============================================================
+
+    async fn do_seed(&self, only: Option<&str>) -> Result<usize, ForgeError> {
+        let dev = env().app.debug;
+        let targets: Vec<&dyn DynSeeder> = match only {
+            Some(id) => {
+                let s = self
+                    .seeds
+                    .iter()
+                    .find(|s| s.id() == id)
+                    .ok_or_else(|| bad(format!("[{id}] no está en la lista de seeds de la app")))?;
+                if s.only_dev() && !dev {
+                    return Err(bad(format!(
+                        "[{id}] es solo de desarrollo (is_only_dev) y app.debug es false"
+                    )));
+                }
+                vec![s.as_ref()]
+            }
+            None => {
+                let done: HashSet<String> = self
+                    .seed_records()
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.status == SeedResult::Ok)
+                    .map(|r| r.seed_id)
+                    .collect();
+                self.seeds
+                    .iter()
+                    .filter(|s| !done.contains(s.id()))
+                    .map(|s| s.as_ref())
+                    .collect()
+            }
+        };
+        if targets.is_empty() {
+            println!("Nada que sembrar.");
+            return Ok(0);
+        }
+
+        let mut ran = 0;
+        for s in &targets {
+            if s.only_dev() && !dev {
+                println!("Omitido:     {} (solo dev)", s.id());
+                continue;
+            }
+            let start = Instant::now();
+            println!("Sembrando:   {}", s.id());
+            if let Err(e) = s.run_seed().await {
+                return Err(self.seed_failed(s.id(), e).await);
+            }
+            self.save_seed(s.id(), SeedResult::Ok, None).await?;
+            println!("Sembrado:    {} ({} ms)", s.id(), start.elapsed().as_millis());
+            ran += 1;
+        }
+        Ok(ran)
+    }
+
+    /// Registra el fallo (para que vuelva a correr) y arma el mensaje con la advertencia.
+    async fn seed_failed(&self, id: &str, mut e: ForgeError) -> ForgeError {
+        log::error(
+            format!("[{id}] el seed falló"),
+            Some(json!({ "mod": "migration::seed", "error": e.message })),
+        );
+        let saved = self.save_seed(id, SeedResult::Error, Some(&e.message)).await;
+        e.message = format!(
+            "[{id}] {}\n  ⚠ el seed puede haber quedado a medias: revísalo a mano",
+            e.message
+        );
+        match saved {
+            Ok(()) => e
+                .message
+                .push_str("\n  ↻ quedó registrado como error: se vuelve a correr en el próximo seed"),
+            Err(save) => e
+                .message
+                .push_str(&format!("\n  ✗ tampoco se pudo registrar el fallo: {}", save.message)),
+        }
+        e
+    }
+
+    async fn save_seed(&self, id: &str, status: SeedResult, error: Option<&str>) -> Result<(), ForgeError> {
+        let error = error.map_or(Bson::Null, |e| Bson::String(e.to_string()));
+        let status = to_bson(&status).unwrap_or(Bson::Null);
+        self.seeds_coll()
+            .update_one(
+                doc! { "seed_id": id },
+                doc! {
+                    "$set": { "status": status, "error": error, "ran_at": DateTime::now() },
+                    "$inc": { "attempts": 1_i64 },
+                },
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| db_err("migration::seed", format!("No se pudo registrar el seed [{id}]"), e))?;
+        Ok(())
+    }
+
+    async fn seed_records(&self) -> Result<Vec<SeedRecord>, ForgeError> {
+        self.seeds_coll()
+            .find(doc! {})
+            .sort(doc! { "seed_id": 1 })
+            .await
+            .map_err(|e| db_err("migration::seed_records", "No se pudieron leer los seeds", e))?
+            .try_collect()
+            .await
+            .map_err(|e| db_err("migration::seed_records", "No se pudieron leer los seeds", e))
     }
 
     // ============================================================
@@ -556,6 +733,10 @@ impl Migrator {
         self.db().collection(SchemaVersion::coll_name())
     }
 
+    fn seeds_coll(&self) -> Collection<SeedRecord> {
+        self.db().collection(SeedRecord::coll_name())
+    }
+
     fn lock_coll(&self) -> Collection<Document> {
         self.db().collection(&lock_name())
     }
@@ -587,6 +768,18 @@ impl Migrator {
             .create_indexes(indexes)
             .await
             .map_err(|e| db_err("migration::ensure_system", "No se pudo preparar migration_schemas", e))?;
+
+        let unique = IndexModel::builder()
+            .keys(doc! { "seed_id": 1 })
+            .options(IndexOptions::builder().unique(true).build())
+            .build();
+        self.seeds_coll().create_index(unique).await.map_err(|e| {
+            db_err(
+                "migration::ensure_system",
+                "No se pudo preparar la colección de seeds",
+                e,
+            )
+        })?;
         Ok(())
     }
 
@@ -841,6 +1034,24 @@ fn state_of(v: &SchemaVersion) -> State {
     }
 }
 
+/// Formato y duplicados de una lista ya ordenada.
+fn check_ids<'a>(label: &str, ids: impl Iterator<Item = &'a str>, example: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut prev: Option<&str> = None;
+    for id in ids {
+        if prev == Some(id) {
+            errs.push(format!("{label} duplicado: [{id}]"));
+        }
+        if !valid_id(id) {
+            errs.push(format!(
+                "{label} inválido: [{id}], formato yymmdd_hhNN_nombre (ej. 261122_1401_{example})"
+            ));
+        }
+        prev = Some(id);
+    }
+    errs
+}
+
 /// `yymmdd_hhNN_nombre`
 fn valid_id(id: &str) -> bool {
     let b = id.as_bytes();
@@ -893,7 +1104,16 @@ fn warn(coll: &str, warnings: &[String]) {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_id;
+    use super::{check_ids, valid_id};
+
+    #[test]
+    fn ids_duplicados_e_invalidos() {
+        let ids = ["261122_1501_a", "261122_1501_a", "261122_1502_B"];
+        let errs = check_ids("seed_id", ids.into_iter(), "users_admin");
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(errs[0].contains("duplicado"));
+        assert!(errs[1].contains("inválido"));
+    }
 
     #[test]
     fn formato_de_id() {

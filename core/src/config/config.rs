@@ -79,6 +79,8 @@ pub struct DbEnv {
     pub migrations_collection: String,
     /// Historial de versiones del esquema de cada colección (lo usan `alter_collection` y `revert`).
     pub migration_schemas_collection: String,
+    /// Registro de seeds ejecutados (`seed_id`, `status`, `error`, `attempts`, `ran_at`).
+    pub migration_seeds_collection: String,
 }
 
 impl Default for DbEnv {
@@ -88,6 +90,7 @@ impl Default for DbEnv {
             string_connection: "mongodb://localhost:27017".into(),
             migrations_collection: "migrations".into(),
             migration_schemas_collection: "migration_schemas".into(),
+            migration_seeds_collection: "migration_seeds".into(),
         }
     }
 }

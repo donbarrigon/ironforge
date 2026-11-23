@@ -1,5 +1,5 @@
-//! Modelos de las colecciones del sistema: `migrations` y `migration_schemas`
-//! (nombres configurables en `env().db`).
+//! Modelos de las colecciones del sistema: `migrations`, `migration_schemas` y
+//! `migration_seeds` (nombres configurables en `env().db`).
 
 use mongodb::bson::DateTime;
 use mongodb::bson::oid::ObjectId;
@@ -75,6 +75,43 @@ pub struct SchemaVersion {
 impl ODModel for SchemaVersion {
     fn coll_name() -> &'static str {
         env().db.migration_schemas_collection.as_str()
+    }
+
+    fn get_id(&self) -> Option<ObjectId> {
+        self.id
+    }
+
+    fn set_id(&mut self, id: ObjectId) {
+        self.id = Some(id);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedResult {
+    Ok,
+    Error,
+}
+
+/// Último resultado de un seed. `ok` no vuelve a correr; `error` sí.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeedRecord {
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub seed_id: String,
+    pub status: SeedResult,
+    /// Mensaje del último fallo (`None` si terminó bien).
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Veces que se ha corrido (bien o mal).
+    #[serde(default)]
+    pub attempts: i64,
+    pub ran_at: DateTime,
+}
+
+impl ODModel for SeedRecord {
+    fn coll_name() -> &'static str {
+        env().db.migration_seeds_collection.as_str()
     }
 
     fn get_id(&self) -> Option<ObjectId> {

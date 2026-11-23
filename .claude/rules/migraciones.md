@@ -10,16 +10,17 @@ Estilo Laravel, adaptado a Mongo. Implementado; este archivo es la referencia de
 ## Archivos
 
 - `migration.rs`: traits `Migration` y `DynMigration` (blanket impl, futures en `Box`).
+- `seeder.rs`: traits `Seeder` y `DynSeeder` (mismo patrón).
 - `schema.rs`: `Schema` (create/alter/rename/drop/revert/none + config de validación).
 - `blueprint.rs`: `Blueprint` (tipos de campo, índices de colección, ops de alter).
 - `field.rs`: `FieldDef` (se guarda), `Field<'_, K>` builders tipados por marcador `kind::*`, `Item`.
 - `index.rs`: `UniqueType`, `IndexSpec` → `IndexDef` (keys + `IndexOptions` serializado), nombres deterministas.
 - `validation.rs`: `Validation`, `ValidationState` (se guarda), generación y fusión del `$jsonSchema`.
 - `resolve.rs`: aplica un Blueprint sobre la versión anterior y valida todo, **sin I/O** (testeable).
-- `runner.rs`: `Migrator` (migrate/rollback/reset/fresh/status/unlock, lock, aplicación en Mongo).
+- `runner.rs`: `Migrator` (migrate/rollback/reset/fresh/seed/status/unlock, lock, aplicación en Mongo).
 - `cli.rs`: `run()` para el binario `src/bin/migrate` de la app.
-- `models.rs`: `MigrationRecord` y `SchemaVersion` (implementan `ODModel`).
-- Tests: `#[cfg(test)]` en index/validation/resolve/runner/cli y `core/src/test/migration_migration.rs`.
+- `models.rs`: `MigrationRecord`, `SchemaVersion` y `SeedRecord` (implementan `ODModel`).
+- Tests: `#[cfg(test)]` en index/validation/resolve/runner/cli, `core/src/test/migration_migration.rs` y `migration_seeder.rs`.
 
 ## Trait `Migration`
 
@@ -164,10 +165,31 @@ pub enum UniqueType { Normal, Sparse, Partial(Document) }
 
 - `migrations`: `{ migration_id (único), batch, ran_at }`.
 - `migration_schemas`: una versión por cambio `{ collection, migration_id, batch, version, op: create|alter|rename|drop, fields[], indexes[{name, keys, options}], validation: { mode: none|auto|add|custom, extra, level, action, additional_properties }, created_at }`. El estado actual de una colección es su última versión, y `revert` borra la versión y aplica la anterior.
-- Nombres configurables en `DbEnv` con default (`migrations`, `migration_schemas`).
+- `migration_seeds`: un documento por seed `{ seed_id (único), status: ok|error, error, attempts, ran_at }`.
+- Nombres configurables en `DbEnv` con default (`migrations`, `migration_schemas`, `migration_seeds`).
 - Al correr cualquier comando de migración, si no existen se crean con sus índices.
 - Lock de concurrencia: documento `{_id: "lock"}` en `{migrations_collection}_lock`. Si el proceso muere con el lock tomado, se libera con el comando `unlock`.
 - `Session::init` sigue creando sus propios índices (no depende de migraciones).
+
+## Seeds
+
+Sin factories ni `down`: solo un id y una función.
+
+```rust
+pub struct UsersAdmin;
+
+impl Seeder for UsersAdmin {
+    fn seed_id(&self) -> &'static str { "261122_1501_users_admin" }
+    fn is_only_dev(&self) -> bool { false }   // opcional, por defecto false
+    async fn run(&self) -> Result<(), ForgeError> { .. }
+}
+```
+
+- `seed_id` con el mismo formato que `migration_id`; archivo con prefijo `s` (`s261122_1501_users_admin.rs`). Corren en orden de id, validados (formato y duplicados) al cargar la lista.
+- Termina bien → `status: ok` en `migration_seeds` y no vuelve a correr (salvo `seed --id`).
+- Falla → se registra `status: error` con el mensaje (`attempts` se incrementa siempre), se detiene la corrida y se avisa que puede haber quedado a medias (revisión manual). En la siguiente corrida vuelve a correr; al pasar, el mismo documento queda `ok`.
+- `is_only_dev()`: con `app.debug: false` se salta (no se registra, sale `Omitido (solo dev)`). `seed --id` de un seed solo-dev con debug false es error.
+- `fresh` borra también `migration_seeds`, así `fresh --seed` vuelve a sembrar todo.
 
 ## Ejecución (binario aparte, nunca la app)
 
@@ -176,14 +198,17 @@ mi_app/
 ├── Cargo.toml              # default-run = "mi_app"
 ├── src/main.rs             # la app: no conoce las migraciones
 └── src/bin/migrate/
-    ├── main.rs             # ironforge::migration::run(migrations::migrations()).await
-    └── migrations/
-        ├── mod.rs          # fn migrations() -> Vec<Box<dyn DynMigration>> (lo mantiene blacksmith)
-        └── m261122_1401_create_users.rs   # mod m261122_1401_create_users;
+    ├── main.rs             # ironforge::migration::run(migrations::migrations(), seeds::seeds()).await
+    ├── migrations/
+    │   ├── mod.rs          # fn migrations() -> Vec<Box<dyn DynMigration>> (lo mantiene blacksmith)
+    │   └── m261122_1401_create_users.rs   # mod m261122_1401_create_users;
+    └── seeds/
+        ├── mod.rs          # fn seeds() -> Vec<Box<dyn DynSeeder>>
+        └── s261122_1501_users_admin.rs
 ```
 
 - `run` parsea los args y hace un init mínimo: `load_env` + `log` + `ODMongo`, sin Session ni servidor.
-- Comandos: `migrate` (por defecto), `rollback` (último batch completo), `rollback --step N`, `reset`, `fresh`, `status`, `unlock`, `help`. Se acepta también el prefijo `migrate:` (`migrate:rollback`). Con `debug: false`, `fresh`/`reset` piden confirmación salvo `--force`.
+- Comandos: `migrate` (por defecto), `migrate --seed`, `rollback` (último batch completo), `rollback --step N`, `reset`, `fresh`, `fresh --seed`, `seed` (nuevos y con error), `seed --id ID` (uno, aunque esté ok), `status` (migraciones y seeds), `unlock`, `help`. Se acepta también el prefijo `migrate:` (`migrate:rollback`). Con `debug: false`, `fresh`/`reset`/`seed --id` piden confirmación salvo `--force`. Todos usan el mismo lock.
 - `fresh` borra todas las colecciones de la base (menos `system.*` y el lock).
 - Desarrollo: blacksmith corre `cargo run --bin migrate -- <comando>`. Producción: ejecutable `migrate` aparte.
 - No hay auto-migración al arrancar el servidor.
