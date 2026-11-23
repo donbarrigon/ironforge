@@ -29,6 +29,8 @@ pub use auth::csrf::{csrf, csrf_with, validate_csrf, validate_csrf_with};
 pub mod db;
 pub use db::mongo_model::ODModel;
 
+pub mod migration;
+
 pub mod cache;
 
 pub mod middleware;

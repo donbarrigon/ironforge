@@ -75,6 +75,10 @@ impl AppEnv {
 pub struct DbEnv {
     pub name: String,
     pub string_connection: String,
+    /// Registro de migraciones ejecutadas (`migration_id`, `batch`, `ran_at`).
+    pub migrations_collection: String,
+    /// Historial de versiones del esquema de cada colección (lo usan `alter_collection` y `revert`).
+    pub migration_schemas_collection: String,
 }
 
 impl Default for DbEnv {
@@ -82,6 +86,8 @@ impl Default for DbEnv {
         Self {
             name: "sample_mflix".into(),
             string_connection: "mongodb://localhost:27017".into(),
+            migrations_collection: "migrations".into(),
+            migration_schemas_collection: "migration_schemas".into(),
         }
     }
 }
