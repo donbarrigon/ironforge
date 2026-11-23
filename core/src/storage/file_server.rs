@@ -1,14 +1,11 @@
-//! Archivos estáticos de `public/resources/` (relativo a donde se ejecuta el servidor).
-//!
-//! ```ignore
-//! r.get("/resources/*", ironforge::handler::resources::serve);
-//! // /resources/css/auth/login.css → public/resources/css/auth/login.css
-//! ```
+//! Lo común de [`resource_controller`](super::resource_controller) y
+//! [`storage_controller`](super::storage_controller): sirve un archivo de una
+//! carpeta a partir del comodín de la ruta (`/algo/*`).
 //!
 //! - Solo extensiones conocidas (css, js, fuentes, imágenes); lo demás es 404.
-//! - Nada de `..`, rutas absolutas ni archivos ocultos (`.algo`).
-//! - `Cache-Control: no-cache` + `ETag` (tamaño y fecha): el navegador revalida
-//!   en cada carga y recibe 304 si el archivo no cambió.
+//! - Nada de `..`, rutas absolutas ni archivos ocultos (`.algo`): así tampoco
+//!   se ve `public/storage/.tmp`.
+//! - `ETag` (tamaño y fecha): si el navegador ya lo tiene recibe 304.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -19,16 +16,12 @@ use hyper::header;
 use crate::server::dispatch::WILDCARD_PARAM;
 use crate::{Context, ForgeError};
 
-/// Carpeta servida, relativa al directorio de trabajo del servidor.
-pub const RESOURCES_DIR: &str = "public/resources";
-
-/// Controller para `GET /resources/*`.
-pub async fn serve(c: &mut Context) -> Result<(), ForgeError> {
+pub(super) async fn serve_from(c: &mut Context, dir: &str, cache_control: &str) -> Result<(), ForgeError> {
     let rel = c.get_param(WILDCARD_PARAM).unwrap_or("");
     let (Some(rel), Some(mime)) = (safe_rel(rel), content_type(rel)) else {
         return Err(ForgeError::not_found());
     };
-    let path = Path::new(RESOURCES_DIR).join(rel);
+    let path = Path::new(dir).join(rel);
 
     let meta = match tokio::fs::metadata(&path).await {
         Ok(m) if m.is_file() => m,
@@ -41,7 +34,7 @@ pub async fn serve(c: &mut Context) -> Result<(), ForgeError> {
         .map_or(0, |d| d.as_millis());
     let etag = format!("\"{:x}-{:x}\"", meta.len(), modified);
 
-    c.set_header(header::CACHE_CONTROL, "no-cache")?;
+    c.set_header(header::CACHE_CONTROL, cache_control)?;
     c.set_header(header::ETAG, &etag)?;
     c.set_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")?;
 

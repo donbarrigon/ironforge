@@ -115,6 +115,9 @@ pub struct ServerEnv {
     pub port: u16,
     pub https: bool,
     pub auto_cert: bool,
+    /// Tope del body de un request normal (json, msgpack, form...). Un
+    /// multipart usa sus propios límites (`UploadLimits`).
+    pub max_body_bytes: usize,
 }
 
 impl Default for ServerEnv {
@@ -124,6 +127,7 @@ impl Default for ServerEnv {
             port: 8443,
             https: true,
             auto_cert: true,
+            max_body_bytes: 1024 * 1024,
         }
     }
 }
@@ -247,6 +251,13 @@ pub fn env() -> &'static Env {
     return ENV
         .get()
         .expect("ENV is not initialized — call load_env() before accessing the environment");
+}
+
+/// Solo para tests: `Env::default()` si todavía no hay uno cargado (los
+/// `ForgeError` leen `env()` al crearse).
+#[cfg(test)]
+pub(crate) fn init_test_env() {
+    let _ = ENV.set(Env::default());
 }
 
 pub fn load_env() -> Result<(), Box<dyn std::error::Error>> {

@@ -4,10 +4,15 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use crate::ForgeError;
+use crate::handler::UploadedFile;
 use crate::log;
 
 /// Carpeta raíz del storage local, relativa al directorio donde corre la app.
-const ROOT: &str = "public/storage";
+pub(crate) const ROOT: &str = "public/storage";
+
+/// Temporales de los archivos subidos. Dentro de `ROOT` para que guardarlos
+/// sea un `rename` (mismo disco) y no una copia.
+pub(crate) const TMP_DIR: &str = "public/storage/.tmp";
 
 // ─── Lv ─────────────────────────────────────────────────────────────────────
 
@@ -82,18 +87,8 @@ impl LocalStorage {
     /// La escritura es atómica: primero se escribe un `.tmp` y luego se renombra,
     /// así nadie lee un archivo a medio escribir.
     pub async fn save(&self, dir: &str, bytes: &[u8], ext: &str) -> Result<String, ForgeError> {
-        let dir = normalize(dir).ok_or_else(|| invalid_path(dir))?;
-        let ext = normalize_ext(ext).ok_or_else(|| invalid_path(ext))?;
-        let id = random_hex()?;
-
-        let rel = build_rel(&dir, &id, self.lv as u8, &ext);
-        let abs = self.root.join(&rel);
-        // `rel` siempre termina en un nombre de archivo, así que siempre hay padre.
+        let (id, rel, abs) = self.new_file(dir, ext).await?;
         let parent = abs.parent().expect("a file path always has a parent directory");
-
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| io_error("save", &rel, e))?;
 
         let tmp = parent.join(format!(".{id}.tmp"));
         if let Err(e) = tokio::fs::write(&tmp, bytes).await {
@@ -127,6 +122,60 @@ impl LocalStorage {
         }
 
         Ok(new)
+    }
+
+    /// Guarda un archivo recibido por multipart dentro de `dir` y devuelve su
+    /// ruta relativa. La extensión es la real del archivo (`UploadedFile::ext`).
+    ///
+    /// El temporal se mueve (`rename`), no se copia; si el temporal está en
+    /// otro disco se copia y se borra.
+    pub async fn save_upload(&self, dir: &str, mut file: UploadedFile) -> Result<String, ForgeError> {
+        let (_, rel, abs) = self.new_file(dir, file.ext()).await?;
+        let tmp = file
+            .take_tmp()
+            .ok_or_else(|| ForgeError::internal().message("uploaded file already saved"))?;
+
+        let moved = match tokio::fs::rename(&tmp, &abs).await {
+            Err(e) if e.kind() == ErrorKind::CrossesDevices => tokio::fs::copy(&tmp, &abs).await.map(|_| ()),
+            other => other,
+        };
+        let _ = tokio::fs::remove_file(&tmp).await;
+        moved.map_err(|e| io_error("save_upload", &rel, e))?;
+        Ok(rel)
+    }
+
+    /// Como `replace`, pero con un archivo recibido por multipart.
+    pub async fn replace_upload(&self, old: &str, dir: &str, file: UploadedFile) -> Result<String, ForgeError> {
+        let new = self.save_upload(dir, file).await?;
+
+        if !old.trim().is_empty()
+            && let Err(e) = self.delete(old).await
+        {
+            log::warning(
+                "Failed to delete the previous file while replacing it",
+                Some(json!({ "mod": "LocalStorage::replace_upload", "old": old, "new": new, "error": e.message })),
+            );
+        }
+
+        Ok(new)
+    }
+
+    /// Nombre nuevo para un archivo en `dir`, con sus carpetas ya creadas.
+    /// Devuelve `(id, ruta relativa, ruta en disco)`.
+    async fn new_file(&self, dir: &str, ext: &str) -> Result<(String, String, PathBuf), ForgeError> {
+        let dir = normalize(dir).ok_or_else(|| invalid_path(dir))?;
+        let ext = normalize_ext(ext).ok_or_else(|| invalid_path(ext))?;
+        let id = random_hex()?;
+
+        let rel = build_rel(&dir, &id, self.lv as u8, &ext);
+        let abs = self.root.join(&rel);
+        // `rel` siempre termina en un nombre de archivo, así que siempre hay padre.
+        let parent = abs.parent().expect("a file path always has a parent directory");
+
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| io_error("save", &rel, e))?;
+        Ok((id, rel, abs))
     }
 
     /// Borra el archivo. Si no existe devuelve `Ok`: el resultado es el mismo.
@@ -213,7 +262,7 @@ fn build_rel(dir: &str, id: &str, lv: u8, ext: &str) -> String {
 }
 
 /// 16 bytes aleatorios en hex (32 caracteres, sin guiones).
-fn random_hex() -> Result<String, ForgeError> {
+pub(crate) fn random_hex() -> Result<String, ForgeError> {
     let mut buf = [0u8; 16];
     getrandom::fill(&mut buf).map_err(|e| {
         let msg = "Failed to generate the file name";

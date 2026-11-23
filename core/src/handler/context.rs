@@ -11,6 +11,7 @@ use crate::{
     handler::{
         BoxStream, ResBody,
         headers::{self, ContentType},
+        multipart::{self, Multipart, UploadLimits},
     },
     validator::Validator,
 };
@@ -115,10 +116,17 @@ impl Context {
         if let Some(cached) = &self.body_cache {
             return Ok(cached.clone()); // Bytes::clone es barato (Arc por dentro)
         }
-        let collected = http_body_util::BodyExt::collect(self.r.body_mut()).await.map_err(|e| {
-            ForgeError::bad_request()
-                .message("failed to read request body")
-                .caused_by(e)
+        let max = env().server.max_body_bytes;
+        if self.content_length().is_some_and(|len| len > max as u64) {
+            return Err(ForgeError::payload_too_large().message("request body too large"));
+        }
+        let limited = http_body_util::Limited::new(self.r.body_mut(), max);
+        let collected = http_body_util::BodyExt::collect(limited).await.map_err(|e| {
+            if e.is::<http_body_util::LengthLimitError>() {
+                ForgeError::payload_too_large().message("request body too large")
+            } else {
+                ForgeError::bad_request().message(format!("failed to read request body: {e}"))
+            }
         })?;
         let bytes = collected.to_bytes();
         self.body_cache = Some(bytes.clone());
@@ -161,10 +169,48 @@ impl Context {
         }
     }
 
-    // TODO: get_body_multipart<T>() -- multipart/form-data (json + archivos).
-    // Se implementará sin usar el crate `multer`, parseando el boundary y el
-    // stream a mano para tener control total (streaming de archivos a disco
-    // sin pasar por RAM, límites de tamaño propios, etc).
+    /// Lee un `multipart/form-data`: los campos de texto quedan en memoria y
+    /// cada archivo se escribe a un temporal mientras llega. Lo que no cumple
+    /// `limits` corta la lectura en ese momento. Ver [`UploadLimits`].
+    ///
+    /// No usa `max_body_bytes`: el tope es `limits.max_total()`.
+    pub async fn multipart(&mut self, limits: UploadLimits) -> Result<Multipart, ForgeError> {
+        if self.body_cache.is_some() {
+            return Err(ForgeError::internal().message("request body already read"));
+        }
+        let boundary = self
+            .r
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(multipart::boundary)
+            .ok_or_else(|| ForgeError::unsupported_media_type().message("expected multipart/form-data with boundary"))?;
+        if self.content_length().is_some_and(|len| len > limits.total()) {
+            return Err(ForgeError::payload_too_large().message("multipart body too large"));
+        }
+
+        let tmp_dir = std::path::Path::new(crate::storage::local_storage::TMP_DIR);
+        let mut parser = multipart::Parser::new(&boundary, &limits, tmp_dir, self.locale.clone());
+        while let Some(frame) = http_body_util::BodyExt::frame(self.r.body_mut()).await {
+            let frame = frame.map_err(|e| {
+                ForgeError::bad_request()
+                    .message("failed to read request body")
+                    .caused_by(e)
+            })?;
+            if let Ok(data) = frame.into_data() {
+                parser.feed(&data).await?;
+            }
+        }
+        parser.finish().await
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        self.r
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+    }
 
     // ─── Escritura de respuesta ─────────────────────────────────────────────
 

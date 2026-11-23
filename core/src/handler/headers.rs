@@ -17,6 +17,7 @@ pub enum ContentType {
     Csv,
     PlainText,
     Xml,
+    Multipart,
 }
 
 impl ContentType {
@@ -34,6 +35,7 @@ impl ContentType {
             "text/csv" => ContentType::Csv,
             "text/plain" => ContentType::PlainText,
             "application/xml" | "text/xml" => ContentType::Xml,
+            "multipart/form-data" => ContentType::Multipart,
             _ => ContentType::MsgPack,
         }
     }
@@ -57,6 +59,7 @@ impl ContentType {
             ContentType::Csv => "text/csv",
             ContentType::PlainText => "text/plain",
             ContentType::Xml => "application/xml",
+            ContentType::Multipart => "multipart/form-data",
         }
     }
 }
