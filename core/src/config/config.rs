@@ -75,7 +75,7 @@ impl AppEnv {
 pub struct DbEnv {
     pub name: String,
     pub string_connection: String,
-    /// Registro de migraciones ejecutadas (`migration_id`, `batch`, `ran_at`).
+    /// Historial de operaciones de migraciones (`migration_id`, `op` up/down, `batch`, `seq`, `ran_at`).
     pub migrations_collection: String,
     /// Historial de versiones del esquema de cada colección (lo usan `alter_collection` y `revert`).
     pub migration_schemas_collection: String,

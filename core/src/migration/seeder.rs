@@ -21,8 +21,8 @@ use crate::ForgeError;
 /// }
 /// ```
 ///
-/// - Corren en orden de `seed_id`, después de las migraciones (`migrate --seed`)
-///   o solos (`migrate seed`).
+/// - Corren en orden de `seed_id`, después de las migraciones (`migration seed`)
+///   o solos (`seed`).
 /// - Si termina bien queda `ok` en `migration_seeds` y no vuelve a correr.
 /// - Si falla queda `error` con el mensaje y se vuelve a correr la próxima vez.
 ///   No hay transacción: lo que alcanzó a hacer queda hecho.

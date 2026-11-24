@@ -17,10 +17,11 @@ Estilo Laravel, adaptado a Mongo. Implementado; este archivo es la referencia de
 - `index.rs`: `UniqueType`, `IndexSpec` → `IndexDef` (keys + `IndexOptions` serializado), nombres deterministas.
 - `validation.rs`: `Validation`, `ValidationState` (se guarda), generación y fusión del `$jsonSchema`.
 - `resolve.rs`: aplica un Blueprint sobre la versión anterior y valida todo, **sin I/O** (testeable).
-- `runner.rs`: `Migrator` (migrate/rollback/reset/fresh/seed/status/unlock, lock, aplicación en Mongo).
-- `cli.rs`: `run()` para el binario `src/bin/migrate` de la app.
+- `plan.rs`: `Step` (Up/Down), estado desde el historial y validación de planes, **sin I/O** (testeable).
+- `runner.rs`: `Migrator` (migrate/run/rollback/reset/refresh/fresh/seed/status/unlock, lock, aplicación en Mongo).
+- `cli.rs`: `run()` para el binario `src/bin/migrate` de la app (misma sintaxis que `blacksmith run`).
 - `models.rs`: `MigrationRecord`, `SchemaVersion` y `SeedRecord` (implementan `ODModel`).
-- Tests: `#[cfg(test)]` en index/validation/resolve/runner/cli, `core/src/test/migration_migration.rs` y `migration_seeder.rs`.
+- Tests: `#[cfg(test)]` en index/validation/resolve/plan/runner/cli, `core/src/test/migration_migration.rs` y `migration_seeder.rs`.
 
 ## Trait `Migration`
 
@@ -163,7 +164,7 @@ pub enum UniqueType { Normal, Sparse, Partial(Document) }
 
 ## Colecciones del sistema (modelos dentro de ironforge)
 
-- `migrations`: `{ migration_id (único), batch, ran_at }`.
+- `migrations`: historial append-only `{ migration_id, op: up|down, batch, seq, ran_at }`. El estado de una migración es su último registro (`up` = ejecutada; `down` o sin registro = pendiente). `seq` es el orden global. Ningún comando borra registros salvo `fresh`. Si existe el índice único viejo en `migration_id`, `ensure_system` lo quita.
 - `migration_schemas`: una versión por cambio `{ collection, migration_id, batch, version, op: create|alter|rename|drop, fields[], indexes[{name, keys, options}], validation: { mode: none|auto|add|custom, extra, level, action, additional_properties }, created_at }`. El estado actual de una colección es su última versión, y `revert` borra la versión y aplica la anterior.
 - `migration_seeds`: un documento por seed `{ seed_id (único), status: ok|error, error, attempts, ran_at }`.
 - Nombres configurables en `DbEnv` con default (`migrations`, `migration_schemas`, `migration_seeds`).
@@ -186,10 +187,10 @@ impl Seeder for UsersAdmin {
 ```
 
 - `seed_id` con el mismo formato que `migration_id`; archivo con prefijo `s` (`s261122_1501_users_admin.rs`). Corren en orden de id, validados (formato y duplicados) al cargar la lista.
-- Termina bien → `status: ok` en `migration_seeds` y no vuelve a correr (salvo `seed --id`).
+- Termina bien → `status: ok` en `migration_seeds` y no vuelve a correr (salvo `seed [s<id>]`).
 - Falla → se registra `status: error` con el mensaje (`attempts` se incrementa siempre), se detiene la corrida y se avisa que puede haber quedado a medias (revisión manual). En la siguiente corrida vuelve a correr; al pasar, el mismo documento queda `ok`.
-- `is_only_dev()`: con `app.debug: false` se salta (no se registra, sale `Omitido (solo dev)`). `seed --id` de un seed solo-dev con debug false es error.
-- `fresh` borra también `migration_seeds`, así `fresh --seed` vuelve a sembrar todo.
+- `is_only_dev()`: con `app.debug: false` se salta (no se registra, sale `Omitido (solo dev)`). `seed [s<id>]` de un seed solo-dev con debug false es error (se valida toda la lista antes de correr).
+- `fresh` borra también `migration_seeds`, así `migration fresh seed` vuelve a sembrar todo.
 
 ## Ejecución (binario aparte, nunca la app)
 
@@ -208,9 +209,17 @@ mi_app/
 ```
 
 - `run` parsea los args y hace un init mínimo: `load_env` + `log` + `ODMongo`, sin Session ni servidor.
-- Comandos: `migrate` (por defecto), `migrate --seed`, `rollback` (último batch completo), `rollback --step N`, `reset`, `fresh`, `fresh --seed`, `seed` (nuevos y con error), `seed --id ID` (uno, aunque esté ok), `status` (migraciones y seeds), `unlock`, `help`. Se acepta también el prefijo `migrate:` (`migrate:rollback`). Con `debug: false`, `fresh`/`reset`/`seed --id` piden confirmación salvo `--force`. Todos usan el mismo lock.
-- `fresh` borra todas las colecciones de la base (menos `system.*` y el lock).
-- Desarrollo: blacksmith corre `cargo run --bin migrate -- <comando>`. Producción: ejecutable `migrate` aparte.
+- Sintaxis (la misma de `blacksmith run`, que pasa los args tal cual): palabras sin `--` y listas entre corchetes. Los args se unen y se re-tokenizan, así `[a, b]` cortado por la shell se recupera; se admiten espacios y saltos de línea alrededor de las comas.
+  - `migration` (pendientes), `migration rollback [step N]`, `migration reset [force]`, `migration refresh [force]`, `migration fresh [force]`, `migration status [json]`, `migration unlock`, `status [json]`, `help`.
+  - `migration [m<id>, -m<id>, ...]`: pasos en el orden escrito, `m` = up (exige pendiente), `-m` = down (exige ejecutada), todos en un batch nuevo. No admite flags salvo `seed`.
+  - `seed` al final de `migration`, `refresh`, `fresh` o `[...]`: corre los seeds pendientes después; `seed [s<id>, ...]` solo esos.
+  - `seed` (nuevos y con error), `seed [s<id>, ...] [force]` (esos, en ese orden, aunque estén ok).
+  - Ids con prefijo `m`/`s` obligatorio en la línea de comandos; internamente se guardan sin prefijo.
+  - `force`: con `debug: false`, `reset`/`refresh`/`fresh`/`seed [...]` piden confirmación salvo `force`. Todos usan el mismo lock.
+  - `status json`: una línea JSON `{ migrations: [{id, collection, applied, last_op, batch, ran_at, in_code}], seeds: [{id, status, error, attempts, only_dev, in_code}] }` para blacksmith.
+- Todo comando que ejecuta migraciones arma un plan de `Step` (migrate = ups pendientes en orden de id; rollback = downs del último batch de las ejecutadas, en orden inverso de aplicación; `step N` = las últimas N; reset = todas; refresh = reset + todas las ups en un solo plan y batch) y lo **valida completo antes de ejecutar** (`plan::validate`, simulando el orden). Un `down` se bloquea si una migración aplicada después y todavía ejecutada toca la misma colección (el error dice cuáles bajar primero). La ejecución se detiene en el primer error; lo que ya corrió queda registrado.
+- `fresh` borra todas las colecciones de la base (menos `system.*` y el lock), incluidos los registros de migraciones y seeds.
+- Desarrollo: blacksmith corre `cargo run --bin migrate -- <args>`. Producción: ejecutable `migrate` aparte.
 - No hay auto-migración al arrancar el servidor.
 - Si las migraciones de datos necesitan los modelos de la app, la app debe tener `lib.rs`.
 

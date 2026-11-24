@@ -15,7 +15,8 @@ use serde_json::json;
 use super::blueprint::Blueprint;
 use super::index::IndexDef;
 use super::migration::DynMigration;
-use super::models::{MigrationRecord, SchemaOpKind, SchemaVersion, SeedRecord, SeedResult};
+use super::models::{MigrationOp, MigrationRecord, SchemaOpKind, SchemaVersion, SeedRecord, SeedResult};
+use super::plan::{Step, applied, last_ops, pending_steps, rollback_steps, validate};
 use super::resolve::{Mode, State, resolve};
 use super::schema::{Schema, SchemaOp};
 use super::seeder::DynSeeder;
@@ -34,10 +35,22 @@ enum Dir {
 #[derive(Debug, Clone)]
 pub struct MigrationStatus {
     pub migration_id: String,
-    /// `Some(batch)` si ya se ejecutó.
+    /// `None` si no está en el código.
+    pub collection: Option<String>,
+    /// Última operación registrada: `Some(Up)` = ejecutada; `None` o
+    /// `Some(Down)` = pendiente.
+    pub last_op: Option<MigrationOp>,
+    /// Batch de la última operación.
     pub batch: Option<i64>,
+    pub ran_at: Option<DateTime>,
     /// false = está registrada en la base pero no en la lista de la app.
     pub in_code: bool,
+}
+
+impl MigrationStatus {
+    pub fn is_applied(&self) -> bool {
+        self.last_op == Some(MigrationOp::Up)
+    }
 }
 
 /// Estado de un seed para `status`.
@@ -94,12 +107,34 @@ impl Migrator {
     // COMANDOS
     // ============================================================
 
+    // Los comandos que aceptan `seeds` corren los seeds al final con el mismo
+    // lock: `None` = no corre seeds, `Some(&[])` = los pendientes (ver `seed`),
+    // `Some(ids)` = solo esos.
+
     /// Ejecuta las pendientes en un batch nuevo. Devuelve cuántas corrió.
-    pub async fn migrate(&self) -> Result<usize, ForgeError> {
-        self.with_lock(self.do_migrate()).await
+    pub async fn migrate(&self, seeds: Option<&[String]>) -> Result<usize, ForgeError> {
+        self.with_lock(async {
+            let n = self.do_migrate().await?;
+            self.then_seed(seeds).await?;
+            Ok(n)
+        })
+        .await
+    }
+
+    /// Ejecuta los pasos en el orden dado (`Up` exige que esté pendiente,
+    /// `Down` que esté ejecutada), todos en un batch nuevo. El plan completo se
+    /// valida antes de ejecutar nada. Devuelve cuántos pasos corrió.
+    pub async fn run(&self, steps: &[Step], seeds: Option<&[String]>) -> Result<usize, ForgeError> {
+        self.with_lock(async {
+            let n = self.run_steps(steps, "Nada que ejecutar.").await?;
+            self.then_seed(seeds).await?;
+            Ok(n)
+        })
+        .await
     }
 
     /// `None` revierte el último batch completo; `Some(n)` las últimas `n` migraciones.
+    /// Devuelve cuántas revirtió.
     pub async fn rollback(&self, steps: Option<usize>) -> Result<usize, ForgeError> {
         self.with_lock(self.do_rollback(steps)).await
     }
@@ -109,34 +144,37 @@ impl Migrator {
         self.with_lock(self.do_rollback(Some(usize::MAX))).await
     }
 
-    /// Borra todas las colecciones de la base (también el registro de seeds) y
-    /// ejecuta todas las migraciones; con `seed` corre después los seeds.
-    pub async fn fresh(&self, seed: bool) -> Result<usize, ForgeError> {
+    /// Revierte todas y vuelve a ejecutar todas, en un solo plan (validado
+    /// completo antes de empezar) y un solo batch. Devuelve cuántos pasos corrió.
+    pub async fn refresh(&self, seeds: Option<&[String]>) -> Result<usize, ForgeError> {
+        self.with_lock(async {
+            let records = self.records().await?;
+            let mut steps = rollback_steps(&applied(&records), Some(usize::MAX));
+            steps.extend(self.migrations.iter().map(|m| Step::Up(m.id().to_string())));
+            let n = self.run_steps(&steps, "Nada que refrescar.").await?;
+            self.then_seed(seeds).await?;
+            Ok(n)
+        })
+        .await
+    }
+
+    /// Borra todas las colecciones de la base (también los registros de
+    /// migraciones y seeds) y ejecuta todas las migraciones.
+    pub async fn fresh(&self, seeds: Option<&[String]>) -> Result<usize, ForgeError> {
         self.with_lock(async {
             let n = self.do_fresh().await?;
-            if seed {
-                self.do_seed(None).await?;
-            }
+            self.then_seed(seeds).await?;
             Ok(n)
         })
         .await
     }
 
-    /// `migrate` + `seed` con un solo lock. Devuelve cuántas migraciones corrió.
-    pub async fn migrate_and_seed(&self) -> Result<usize, ForgeError> {
-        self.with_lock(async {
-            let n = self.do_migrate().await?;
-            self.do_seed(None).await?;
-            Ok(n)
-        })
-        .await
-    }
-
-    /// `None`: corre los seeds que no han terminado bien (nuevos o con `error`).
-    /// `Some(id)`: corre solo ese, aunque ya esté `ok`. Con `app.debug: false`
-    /// se saltan los `is_only_dev()`. Devuelve cuántos corrió.
-    pub async fn seed(&self, only: Option<&str>) -> Result<usize, ForgeError> {
-        self.with_lock(self.do_seed(only)).await
+    /// `[]`: corre los seeds que no han terminado bien (nuevos o con `error`)
+    /// y salta los `is_only_dev()` con `app.debug: false`.
+    /// `ids`: corre solo esos, en ese orden, aunque ya estén `ok`.
+    /// Devuelve cuántos corrió.
+    pub async fn seed(&self, ids: &[String]) -> Result<usize, ForgeError> {
+        self.with_lock(self.do_seed(ids)).await
     }
 
     pub async fn seed_status(&self) -> Result<Vec<SeederStatus>, ForgeError> {
@@ -174,22 +212,22 @@ impl Migrator {
 
     pub async fn status(&self) -> Result<Vec<MigrationStatus>, ForgeError> {
         let records = self.records().await?;
-        let mut out: Vec<MigrationStatus> = self
-            .migrations
-            .iter()
-            .map(|m| MigrationStatus {
-                migration_id: m.id().to_string(),
-                batch: records.iter().find(|r| r.migration_id == m.id()).map(|r| r.batch),
-                in_code: true,
-            })
-            .collect();
-        for r in &records {
-            if self.find(&r.migration_id).is_none() {
-                out.push(MigrationStatus {
-                    migration_id: r.migration_id.clone(),
-                    batch: Some(r.batch),
-                    in_code: false,
-                });
+        let last = last_ops(&records);
+        let status = |id: &str, in_code: bool| {
+            let r = last.get(id);
+            MigrationStatus {
+                migration_id: id.to_string(),
+                collection: self.find(id).map(|m| m.collection().to_string()),
+                last_op: r.map(|r| r.op),
+                batch: r.map(|r| r.batch),
+                ran_at: r.map(|r| r.ran_at),
+                in_code,
+            }
+        };
+        let mut out: Vec<MigrationStatus> = self.migrations.iter().map(|m| status(m.id(), true)).collect();
+        for id in last.keys() {
+            if self.find(id).is_none() {
+                out.push(status(id, false));
             }
         }
         out.sort_by(|a, b| a.migration_id.cmp(&b.migration_id));
@@ -212,50 +250,66 @@ impl Migrator {
     // ============================================================
 
     async fn do_migrate(&self) -> Result<usize, ForgeError> {
-        let ran: HashSet<String> = self.records().await?.into_iter().map(|r| r.migration_id).collect();
-        let pending: Vec<&dyn DynMigration> = self
-            .migrations
-            .iter()
-            .map(|m| m.as_ref())
-            .filter(|m| !ran.contains(m.id()))
-            .collect();
-        if pending.is_empty() {
-            println!("Nada que migrar.");
-            return Ok(0);
-        }
-
-        let batch = self.last_batch().await? + 1;
-        for m in &pending {
-            let start = Instant::now();
-            println!("Migrando:    {}", m.id());
-            self.run_up(*m, batch).await.map_err(|e| with_context(m.id(), e))?;
-            println!("Migrado:     {} ({} ms)", m.id(), start.elapsed().as_millis());
-        }
-        Ok(pending.len())
+        let records = self.records().await?;
+        let steps = pending_steps(self.migrations.iter().map(|m| m.id()), &applied(&records));
+        self.run_steps(&steps, "Nada que migrar.").await
     }
 
-    async fn run_up(&self, m: &dyn DynMigration, batch: i64) -> Result<(), ForgeError> {
+    async fn do_rollback(&self, steps: Option<usize>) -> Result<usize, ForgeError> {
+        let records = self.records().await?;
+        let steps = rollback_steps(&applied(&records), steps);
+        self.run_steps(&steps, "Nada que revertir.").await
+    }
+
+    /// Valida el plan completo y lo ejecuta en orden en un batch nuevo. Se
+    /// detiene en el primer error: lo que ya corrió queda hecho y registrado.
+    async fn run_steps(&self, steps: &[Step], nothing: &str) -> Result<usize, ForgeError> {
+        if steps.is_empty() {
+            println!("{nothing}");
+            return Ok(0);
+        }
+        let records = self.records().await?;
+        validate(steps, &applied(&records), |id| self.find(id).map(|m| m.collection())).map_err(|errs| {
+            bad(format!(
+                "no se ejecutó nada, el plan tiene errores:\n  - {}",
+                errs.join("\n  - ")
+            ))
+        })?;
+
+        let batch = records.iter().map(|r| r.batch).max().unwrap_or(0) + 1;
+        let mut seq = records.iter().map(|r| r.seq).max().unwrap_or(0);
+        for step in steps {
+            let id = step.id();
+            let m = self
+                .find(id)
+                .ok_or_else(|| bad(format!("[{id}] no está en la lista de migraciones de la app")))?;
+            seq += 1;
+            let start = Instant::now();
+            match step {
+                Step::Up(_) => {
+                    println!("Migrando:    m{id}");
+                    self.run_up(m, batch, seq).await.map_err(|e| with_context(id, e))?;
+                    println!("Migrado:     m{id} ({} ms)", start.elapsed().as_millis());
+                }
+                Step::Down(_) => {
+                    println!("Revirtiendo: m{id}");
+                    self.run_down(m, batch, seq).await.map_err(|e| with_context(id, e))?;
+                    println!("Revertido:   m{id} ({} ms)", start.elapsed().as_millis());
+                }
+            }
+        }
+        Ok(steps.len())
+    }
+
+    async fn run_up(&self, m: &dyn DynMigration, batch: i64, seq: i64) -> Result<(), ForgeError> {
         let schema = m.run_up().await?;
         self.apply(m, schema, batch, Dir::Up).await?;
         if let Err(e) = m.run_after_up().await {
             return Err(self.undo_failed_up(m, batch, e).await);
         }
-        let record = MigrationRecord {
-            id: None,
-            migration_id: m.id().to_string(),
-            batch,
-            ran_at: DateTime::now(),
-        };
-        self.records_coll()
-            .insert_one(&record)
-            .await
-            .map_err(|e| db_err("migration::run_up", "No se pudo registrar la migración", e))?;
-        Ok(())
+        self.save_record(m.id(), MigrationOp::Up, batch, seq).await
     }
 
-    /// `after_up` falló con el esquema ya aplicado: deshace solo esta migración
-    /// (`down` + `after_down`) para que quede como si no hubiera corrido.
-    /// Si el deshacer también falla, devuelve los dos errores.
     async fn undo_failed_up(&self, m: &dyn DynMigration, batch: i64, mut e: ForgeError) -> ForgeError {
         let coll = m.collection();
         println!("  ⚠ [{coll}] after_up falló: se deshace solo esta migración");
@@ -291,50 +345,26 @@ impl Migrator {
         e
     }
 
-    async fn do_rollback(&self, steps: Option<usize>) -> Result<usize, ForgeError> {
-        let mut records = self.records().await?;
-        records.reverse();
-        let targets: Vec<MigrationRecord> = match steps {
-            Some(n) => records.into_iter().take(n).collect(),
-            None => match records.first().map(|r| r.batch) {
-                Some(last) => records.into_iter().take_while(|r| r.batch == last).collect(),
-                None => Vec::new(),
-            },
-        };
-        if targets.is_empty() {
-            println!("Nada que revertir.");
-            return Ok(0);
-        }
-
-        for record in &targets {
-            let id = record.migration_id.as_str();
-            let m = self.find(id).ok_or_else(|| {
-                ForgeError::bad_request().message(format!(
-                    "[{id}] está registrada en la base pero no en la lista de migraciones de la app"
-                ))
-            })?;
-            let start = Instant::now();
-            println!("Revirtiendo: {id}");
-            self.run_down(m, record.batch).await.map_err(|e| with_context(id, e))?;
-            println!("Revertido:   {id} ({} ms)", start.elapsed().as_millis());
-        }
-        Ok(targets.len())
-    }
-
-    async fn run_down(&self, m: &dyn DynMigration, batch: i64) -> Result<(), ForgeError> {
+    async fn run_down(&self, m: &dyn DynMigration, batch: i64, seq: i64) -> Result<(), ForgeError> {
         let schema = m.run_down().await?;
         self.apply(m, schema, batch, Dir::Down).await?;
         m.run_after_down().await?;
+        self.save_record(m.id(), MigrationOp::Down, batch, seq).await
+    }
+
+    async fn save_record(&self, id: &str, op: MigrationOp, batch: i64, seq: i64) -> Result<(), ForgeError> {
+        let record = MigrationRecord {
+            id: None,
+            migration_id: id.to_string(),
+            op,
+            batch,
+            seq,
+            ran_at: DateTime::now(),
+        };
         self.records_coll()
-            .delete_one(doc! { "migration_id": m.id() })
+            .insert_one(&record)
             .await
-            .map_err(|e| {
-                db_err(
-                    "migration::run_down",
-                    "No se pudo borrar el registro de la migración",
-                    e,
-                )
-            })?;
+            .map_err(|e| db_err("migration::save_record", "No se pudo registrar la migración", e))?;
         Ok(())
     }
 
@@ -361,36 +391,45 @@ impl Migrator {
     // SEEDS
     // ============================================================
 
-    async fn do_seed(&self, only: Option<&str>) -> Result<usize, ForgeError> {
+    async fn then_seed(&self, seeds: Option<&[String]>) -> Result<(), ForgeError> {
+        if let Some(ids) = seeds {
+            self.do_seed(ids).await?;
+        }
+        Ok(())
+    }
+
+    async fn do_seed(&self, only: &[String]) -> Result<usize, ForgeError> {
         let dev = env().app.debug;
-        let targets: Vec<&dyn DynSeeder> = match only {
-            Some(id) => {
-                let s = self
-                    .seeds
-                    .iter()
-                    .find(|s| s.id() == id)
-                    .ok_or_else(|| bad(format!("[{id}] no está en la lista de seeds de la app")))?;
-                if s.only_dev() && !dev {
-                    return Err(bad(format!(
-                        "[{id}] es solo de desarrollo (is_only_dev) y app.debug es false"
-                    )));
+        let targets: Vec<&dyn DynSeeder> = if !only.is_empty() {
+            // Se valida toda la lista antes de correr ninguno.
+            let mut errs = Vec::new();
+            let mut list = Vec::new();
+            for id in only {
+                match self.seeds.iter().find(|s| s.id() == id) {
+                    None => errs.push(format!("[s{id}] no está en la lista de seeds de la app")),
+                    Some(s) if s.only_dev() && !dev => errs.push(format!(
+                        "[s{id}] es solo de desarrollo (is_only_dev) y app.debug es false"
+                    )),
+                    Some(s) => list.push(s.as_ref()),
                 }
-                vec![s.as_ref()]
             }
-            None => {
-                let done: HashSet<String> = self
-                    .seed_records()
-                    .await?
-                    .into_iter()
-                    .filter(|r| r.status == SeedResult::Ok)
-                    .map(|r| r.seed_id)
-                    .collect();
-                self.seeds
-                    .iter()
-                    .filter(|s| !done.contains(s.id()))
-                    .map(|s| s.as_ref())
-                    .collect()
+            if !errs.is_empty() {
+                return Err(bad(format!("no se corrió ningún seed:\n  - {}", errs.join("\n  - "))));
             }
+            list
+        } else {
+            let done: HashSet<String> = self
+                .seed_records()
+                .await?
+                .into_iter()
+                .filter(|r| r.status == SeedResult::Ok)
+                .map(|r| r.seed_id)
+                .collect();
+            self.seeds
+                .iter()
+                .filter(|s| !done.contains(s.id()))
+                .map(|s| s.as_ref())
+                .collect()
         };
         if targets.is_empty() {
             println!("Nada que sembrar.");
@@ -400,16 +439,16 @@ impl Migrator {
         let mut ran = 0;
         for s in &targets {
             if s.only_dev() && !dev {
-                println!("Omitido:     {} (solo dev)", s.id());
+                println!("Omitido:     s{} (solo dev)", s.id());
                 continue;
             }
             let start = Instant::now();
-            println!("Sembrando:   {}", s.id());
+            println!("Sembrando:   s{}", s.id());
             if let Err(e) = s.run_seed().await {
                 return Err(self.seed_failed(s.id(), e).await);
             }
             self.save_seed(s.id(), SeedResult::Ok, None).await?;
-            println!("Sembrado:    {} ({} ms)", s.id(), start.elapsed().as_millis());
+            println!("Sembrado:    s{} ({} ms)", s.id(), start.elapsed().as_millis());
             ran += 1;
         }
         Ok(ran)
@@ -423,7 +462,7 @@ impl Migrator {
         );
         let saved = self.save_seed(id, SeedResult::Error, Some(&e.message)).await;
         e.message = format!(
-            "[{id}] {}\n  ⚠ el seed puede haber quedado a medias: revísalo a mano",
+            "[s{id}] {}\n  ⚠ el seed puede haber quedado a medias: revísalo a mano",
             e.message
         );
         match saved {
@@ -746,11 +785,12 @@ impl Migrator {
     }
 
     async fn ensure_system(&self) -> Result<(), ForgeError> {
-        let unique = IndexModel::builder()
-            .keys(doc! { "migration_id": 1 })
-            .options(IndexOptions::builder().unique(true).build())
-            .build();
-        self.records_coll().create_index(unique).await.map_err(|e| {
+        self.migrate_records_index().await?;
+        let indexes = [
+            IndexModel::builder().keys(doc! { "migration_id": 1, "seq": 1 }).build(),
+            IndexModel::builder().keys(doc! { "seq": 1 }).build(),
+        ];
+        self.records_coll().create_indexes(indexes).await.map_err(|e| {
             db_err(
                 "migration::ensure_system",
                 "No se pudo preparar la colección de migraciones",
@@ -800,10 +840,12 @@ impl Migrator {
         Ok(value)
     }
 
+    /// Historial completo en orden de ejecución. Los registros anteriores al
+    /// campo `seq` (seq 0) quedan primero, en orden de `_id`.
     async fn records(&self) -> Result<Vec<MigrationRecord>, ForgeError> {
         self.records_coll()
             .find(doc! {})
-            .sort(doc! { "batch": 1, "migration_id": 1 })
+            .sort(doc! { "seq": 1, "_id": 1 })
             .await
             .map_err(|e| db_err("migration::records", "No se pudieron leer las migraciones", e))?
             .try_collect()
@@ -811,14 +853,41 @@ impl Migrator {
             .map_err(|e| db_err("migration::records", "No se pudieron leer las migraciones", e))
     }
 
-    async fn last_batch(&self) -> Result<i64, ForgeError> {
-        let last = self
-            .records_coll()
-            .find_one(doc! {})
-            .sort(doc! { "batch": -1 })
-            .await
-            .map_err(|e| db_err("migration::last_batch", "No se pudo leer el último batch", e))?;
-        Ok(last.map_or(0, |r| r.batch))
+    /// Antes `migrations` tenía un índice único en `migration_id` (un registro
+    /// por migración). Ahora es un historial: si existe ese índice, se borra.
+    async fn migrate_records_index(&self) -> Result<(), ForgeError> {
+        let cursor = match self.records_coll().list_indexes().await {
+            Ok(cursor) => cursor,
+            // La colección todavía no existe: no hay índice viejo.
+            Err(e) if matches!(&*e.kind, ErrorKind::Command(c) if c.code == 26) => return Ok(()),
+            Err(e) => {
+                return Err(db_err(
+                    "migration::ensure_system",
+                    "No se pudieron leer los índices de migraciones",
+                    e,
+                ));
+            }
+        };
+        let indexes: Vec<IndexModel> = cursor.try_collect().await.map_err(|e| {
+            db_err(
+                "migration::ensure_system",
+                "No se pudieron leer los índices de migraciones",
+                e,
+            )
+        })?;
+        let legacy = indexes
+            .iter()
+            .find(|i| i.keys == doc! { "migration_id": 1 } && i.options.as_ref().and_then(|o| o.unique) == Some(true));
+        if let Some(name) = legacy.and_then(|i| i.options.as_ref()).and_then(|o| o.name.clone()) {
+            self.records_coll().drop_index(name).await.map_err(|e| {
+                db_err(
+                    "migration::ensure_system",
+                    "No se pudo quitar el índice único de migration_id",
+                    e,
+                )
+            })?;
+        }
+        Ok(())
     }
 
     async fn exists(&self, coll: &str) -> Result<bool, ForgeError> {
@@ -1091,7 +1160,7 @@ fn db_err(module: &str, msg: impl Into<String>, e: MongoError) -> ForgeError {
 }
 
 fn with_context(id: &str, mut e: ForgeError) -> ForgeError {
-    e.message = format!("[{id}] {}", e.message);
+    e.message = format!("[m{id}] {}", e.message);
     e
 }
 

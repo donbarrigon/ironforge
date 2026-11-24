@@ -12,13 +12,30 @@ use super::validation::ValidationState;
 use crate::db::mongo_model::ODModel;
 use crate::env;
 
-/// Migración ejecutada.
+/// Operación registrada en el historial de migraciones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationOp {
+    #[default]
+    Up,
+    Down,
+}
+
+/// Una operación (`up` o `down`) de una migración. `migrations` es un log
+/// append-only: el estado de una migración es su último registro. Solo
+/// `fresh` borra registros.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationRecord {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub migration_id: String,
+    #[serde(default)]
+    pub op: MigrationOp,
+    /// Batch del comando que corrió la operación.
     pub batch: i64,
+    /// Orden global de las operaciones (creciente).
+    #[serde(default)]
+    pub seq: i64,
     pub ran_at: DateTime,
 }
 
