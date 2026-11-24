@@ -144,7 +144,10 @@ fn verify(key: &[u8], token: &str, binding: Binding, now: i64) -> bool {
         return false;
     }
     // Primero la firma: no se confía en `expires_at` hasta saber que no fue alterado.
-    if mac(key, &raw[..PAYLOAD_LEN], binding).verify_slice(&raw[PAYLOAD_LEN..]).is_err() {
+    if mac(key, &raw[..PAYLOAD_LEN], binding)
+        .verify_slice(&raw[PAYLOAD_LEN..])
+        .is_err()
+    {
         return false;
     }
     let exp: [u8; EXP_LEN] = raw[NONCE_LEN..PAYLOAD_LEN].try_into().expect("largo fijo");

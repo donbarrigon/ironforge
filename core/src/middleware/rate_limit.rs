@@ -104,7 +104,10 @@ fn handle_ip(limiter: &RateLimiter<IpAddr>, c: &mut Context) -> Ready<Result<(),
 fn group_limiter(max: u32, per_seconds: u64, group: &str) -> Arc<RateLimiter<IpAddr>> {
     static GROUPS: OnceLock<Mutex<AHashMap<String, Arc<RateLimiter<IpAddr>>>>> = OnceLock::new();
     let window = Duration::from_secs(per_seconds);
-    let mut groups = GROUPS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut groups = GROUPS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let limiter = groups
         .entry(group.to_string())
         .or_insert_with(|| Arc::new(RateLimiter::new(max, window)));
@@ -131,7 +134,10 @@ struct Shard<K> {
 
 impl<K> Default for Shard<K> {
     fn default() -> Self {
-        Self { windows: AHashMap::new(), next_purge_ms: 0 }
+        Self {
+            windows: AHashMap::new(),
+            next_purge_ms: 0,
+        }
     }
 }
 
@@ -172,7 +178,10 @@ impl<K: Hash + Eq> RateLimiter<K> {
             shard.next_purge_ms = now + self.window_ms;
         }
 
-        let w = shard.windows.entry(key).or_insert(Window { count: 0, ends_at_ms: 0 });
+        let w = shard.windows.entry(key).or_insert(Window {
+            count: 0,
+            ends_at_ms: 0,
+        });
         if w.ends_at_ms <= now {
             w.count = 0;
             w.ends_at_ms = now + self.window_ms;
@@ -201,14 +210,27 @@ fn client_key(ip: IpAddr) -> IpAddr {
 /// adelante: lo normal es que los tramos fijos vayan antes de las variables.
 fn route_key(path: &str, params: &[Param]) -> Box<str> {
     let path = path.trim_start_matches('/');
-    let mut parts: Vec<&str> = if path.is_empty() { Vec::new() } else { path.split('/').collect() };
+    let mut parts: Vec<&str> = if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split('/').collect()
+    };
 
-    if let Some(rest) = params.iter().find(|p| p.name == WILDCARD_PARAM).filter(|p| !p.value.is_empty()) {
+    if let Some(rest) = params
+        .iter()
+        .find(|p| p.name == WILDCARD_PARAM)
+        .filter(|p| !p.value.is_empty())
+    {
         let n = rest.value.split('/').count();
         parts.truncate(parts.len().saturating_sub(n));
     }
 
-    let mut vars = params.iter().rev().filter(|p| p.name != WILDCARD_PARAM).map(|p| p.value.as_str()).peekable();
+    let mut vars = params
+        .iter()
+        .rev()
+        .filter(|p| p.name != WILDCARD_PARAM)
+        .map(|p| p.value.as_str())
+        .peekable();
     let mut kept: Vec<&str> = Vec::with_capacity(parts.len());
     for part in parts.into_iter().rev() {
         if vars.peek() == Some(&part) {
@@ -248,7 +270,10 @@ mod tests {
     }
 
     fn param(name: &str, value: &str) -> Param {
-        Param { name: name.into(), value: value.into() }
+        Param {
+            name: name.into(),
+            value: value.into(),
+        }
     }
 
     #[test]
@@ -314,7 +339,14 @@ mod tests {
         let quedan_viejas: usize = l
             .shards
             .iter()
-            .map(|s| s.lock().unwrap().windows.values().filter(|w| w.ends_at_ms <= NOW + 120_000).count())
+            .map(|s| {
+                s.lock()
+                    .unwrap()
+                    .windows
+                    .values()
+                    .filter(|w| w.ends_at_ms <= NOW + 120_000)
+                    .count()
+            })
             .sum();
         assert_eq!(quedan_viejas, 0);
     }

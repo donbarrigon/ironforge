@@ -231,10 +231,11 @@ impl UploadedFile {
         let path = self
             .path()
             .ok_or_else(|| ForgeError::internal().message("uploaded file already saved"))?;
-        tokio::fs::read(path)
-            .await
-            .map(Bytes::from)
-            .map_err(|e| ForgeError::internal().message("failed to read uploaded file").caused_by(e))
+        tokio::fs::read(path).await.map(Bytes::from).map_err(|e| {
+            ForgeError::internal()
+                .message("failed to read uploaded file")
+                .caused_by(e)
+        })
     }
 
     /// Entrega el temporal a quien lo va a mover; desde ahí el `Drop` ya no lo borra.
@@ -267,10 +268,16 @@ impl Multipart {
     /// Decodifica los campos de texto a `T` y corre su validación. Si además
     /// faltan archivos obligatorios, van en el mismo 422.
     pub fn data<T: DeserializeOwned + Validator>(&mut self, c: &mut Context) -> Result<T, ForgeError> {
-        let encoded = serde_urlencoded::to_string(&self.fields)
-            .map_err(|e| ForgeError::bad_request().message("invalid multipart fields").caused_by(e))?;
-        let mut data: T = serde_urlencoded::from_str(&encoded)
-            .map_err(|e| ForgeError::bad_request().message("invalid multipart fields").caused_by(e))?;
+        let encoded = serde_urlencoded::to_string(&self.fields).map_err(|e| {
+            ForgeError::bad_request()
+                .message("invalid multipart fields")
+                .caused_by(e)
+        })?;
+        let mut data: T = serde_urlencoded::from_str(&encoded).map_err(|e| {
+            ForgeError::bad_request()
+                .message("invalid multipart fields")
+                .caused_by(e)
+        })?;
 
         let mut ve = match data.validate(c) {
             Ok(()) => ValidationError::new(),
@@ -421,7 +428,11 @@ impl<'a> Parser<'a> {
         let mut missing = Vec::new();
         for r in self.limits.rules.iter().filter(|r| r.required) {
             if !self.files.iter().any(|f| f.field == r.name) {
-                missing.push((r.name.clone(), MSG_REQUIRED.to_string(), vec![("field", r.name.clone())]));
+                missing.push((
+                    r.name.clone(),
+                    MSG_REQUIRED.to_string(),
+                    vec![("field", r.name.clone())],
+                ));
             }
         }
         Ok(Multipart {
@@ -541,7 +552,9 @@ impl<'a> Parser<'a> {
             tokio::fs::create_dir_all(self.tmp_dir).await.map_err(tmp_error)?;
             self.tmp_dir_ready = true;
         }
-        let path = self.tmp_dir.join(format!("{}.part", crate::storage::local_storage::random_hex()?));
+        let path = self
+            .tmp_dir
+            .join(format!("{}.part", crate::storage::local_storage::random_hex()?));
         // El UploadedFile se crea antes que el archivo: si algo falla desde
         // acá, su Drop borra el temporal.
         let file = UploadedFile {
@@ -727,9 +740,16 @@ fn sniff_markup(h: &[u8]) -> Option<&'static str> {
     if has(b"<svg") {
         return Some("svg");
     }
-    if [&b"<!doctype html"[..], b"<html", b"<head", b"<body", b"<script", b"<iframe"]
-        .iter()
-        .any(|s| has(s))
+    if [
+        &b"<!doctype html"[..],
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<script",
+        b"<iframe",
+    ]
+    .iter()
+    .any(|s| has(s))
     {
         return Some("html");
     }
@@ -916,7 +936,9 @@ fn tmp_error(e: std::io::Error) -> ForgeError {
         "Failed to write uploaded file to temp dir",
         Some(serde_json::json!({ "mod": "multipart", "error": e.to_string() })),
     );
-    ForgeError::internal().message("failed to store uploaded file").caused_by(e)
+    ForgeError::internal()
+        .message("failed to store uploaded file")
+        .caused_by(e)
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -975,7 +997,11 @@ mod tests {
     #[tokio::test]
     async fn campos_y_archivo_con_cualquier_tamano_de_chunk() {
         let img = png(3000);
-        let raw = body(&[("nombre", None, b"Ana"), ("avatar", Some("yo.PNG"), &img), ("edad", None, b"30")]);
+        let raw = body(&[
+            ("nombre", None, b"Ana"),
+            ("avatar", Some("yo.PNG"), &img),
+            ("edad", None, b"30"),
+        ]);
         let limits = UploadLimits::new().require("avatar", MB).only(["png"]);
         for chunk in [1, 2, 7, 64, 4096, raw.len()] {
             let mut form = parse(&limits, &raw, chunk).await.unwrap();
@@ -1015,10 +1041,16 @@ mod tests {
         let img = png(2000);
         let raw = body(&[("avatar", Some("a.png"), &img)]);
         // Tamaño por archivo
-        let e = parse(&UploadLimits::new().file("avatar", 1000), &raw, 100).await.err().unwrap();
+        let e = parse(&UploadLimits::new().file("avatar", 1000), &raw, 100)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.status.as_u16(), 422);
         // Campo no declarado
-        let e = parse(&UploadLimits::new().file("otro", MB), &raw, 100).await.err().unwrap();
+        let e = parse(&UploadLimits::new().file("otro", MB), &raw, 100)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.status.as_u16(), 400);
         // Total
         let e = parse(&UploadLimits::new().file("avatar", MB).max_total(500), &raw, 100)
@@ -1027,8 +1059,15 @@ mod tests {
             .unwrap();
         assert_eq!(e.status.as_u16(), 413);
         // Cantidad
-        let raw = body(&[("p", Some("a.png"), &img), ("p", Some("b.png"), &img), ("p", Some("c.png"), &img)]);
-        let e = parse(&UploadLimits::new().files("p", 2, MB), &raw, 100).await.err().unwrap();
+        let raw = body(&[
+            ("p", Some("a.png"), &img),
+            ("p", Some("b.png"), &img),
+            ("p", Some("c.png"), &img),
+        ]);
+        let e = parse(&UploadLimits::new().files("p", 2, MB), &raw, 100)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.status.as_u16(), 422);
         let mut form = parse(&UploadLimits::new().files("p", 3, MB), &raw, 100).await.unwrap();
         assert_eq!(form.take_files("p").unwrap().len(), 3);
@@ -1039,20 +1078,31 @@ mod tests {
         let html = b"<!DOCTYPE html><script>alert(1)</script>".to_vec();
         let disfrazado = body(&[("f", Some("foto.png"), &html)]);
         // Por defecto se rechaza html aunque diga .png
-        let e = parse(&UploadLimits::new().file("f", MB), &disfrazado, 8).await.err().unwrap();
+        let e = parse(&UploadLimits::new().file("f", MB), &disfrazado, 8)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.status.as_u16(), 422);
         // .any() lo permite y lo guarda como html
-        let mut form = parse(&UploadLimits::new().file("f", MB).any(), &disfrazado, 8).await.unwrap();
+        let mut form = parse(&UploadLimits::new().file("f", MB).any(), &disfrazado, 8)
+            .await
+            .unwrap();
         assert_eq!(form.take_file("f").unwrap().unwrap().ext(), "html");
 
         let txt = body(&[("f", Some("notas.TXT"), b"hola")]);
         let mut form = parse(&UploadLimits::new().file("f", MB), &txt, 8).await.unwrap();
         assert_eq!(form.take_file("f").unwrap().unwrap().ext(), "txt");
         // exclude
-        let e = parse(&UploadLimits::new().file("f", MB).exclude(["txt"]), &txt, 8).await.err().unwrap();
+        let e = parse(&UploadLimits::new().file("f", MB).exclude(["txt"]), &txt, 8)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.status.as_u16(), 422);
         // only
-        let e = parse(&UploadLimits::new().file("f", MB).only(["jpeg", "png"]), &txt, 8).await.err().unwrap();
+        let e = parse(&UploadLimits::new().file("f", MB).only(["jpeg", "png"]), &txt, 8)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.status.as_u16(), 422);
         // .only() afecta solo al último campo
         let l = UploadLimits::new().file("a", MB).only(["png"]).file("f", MB);
@@ -1063,15 +1113,34 @@ mod tests {
     async fn malformados() {
         let limits = UploadLimits::new();
         let incompleto = format!("--{B}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhola");
-        assert_eq!(parse(&limits, incompleto.as_bytes(), 4).await.err().unwrap().status.as_u16(), 400);
+        assert_eq!(
+            parse(&limits, incompleto.as_bytes(), 4)
+                .await
+                .err()
+                .unwrap()
+                .status
+                .as_u16(),
+            400
+        );
         let sin_disposition = format!("--{B}\r\nContent-Type: text/plain\r\n\r\nhola\r\n--{B}--");
-        assert_eq!(parse(&limits, sin_disposition.as_bytes(), 4).await.err().unwrap().status.as_u16(), 400);
+        assert_eq!(
+            parse(&limits, sin_disposition.as_bytes(), 4)
+                .await
+                .err()
+                .unwrap()
+                .status
+                .as_u16(),
+            400
+        );
     }
 
     #[test]
     fn boundary_del_content_type() {
         assert_eq!(boundary("multipart/form-data; boundary=abc").as_deref(), Some("abc"));
-        assert_eq!(boundary("Multipart/Form-Data; charset=utf-8; BOUNDARY=\"a b\"").as_deref(), Some("a b"));
+        assert_eq!(
+            boundary("Multipart/Form-Data; charset=utf-8; BOUNDARY=\"a b\"").as_deref(),
+            Some("a b")
+        );
         assert_eq!(boundary("application/json; boundary=abc"), None);
         assert_eq!(boundary("multipart/form-data"), None);
     }

@@ -115,8 +115,11 @@ impl Context {
 
     /// Reemplaza el `Set-Cookie` de la sesión sin tocar otras cookies de la respuesta.
     fn put_session_cookie(&mut self, value: String) -> Result<(), ForgeError> {
-        let value = HeaderValue::from_str(&value)
-            .map_err(|e| ForgeError::internal().message("invalid session Set-Cookie").caused_by(e))?;
+        let value = HeaderValue::from_str(&value).map_err(|e| {
+            ForgeError::internal()
+                .message("invalid session Set-Cookie")
+                .caused_by(e)
+        })?;
         let prefix = format!("{}=", env().session.cookie_name);
         let others: Vec<HeaderValue> = self
             .headers

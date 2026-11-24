@@ -50,7 +50,11 @@ pub(crate) fn resolve<'a>(router: &'a Router, method: &str, path: &str) -> Optio
         return Some((segment, Vec::new()));
     }
 
-    let parts: Vec<&str> = if path.is_empty() { Vec::new() } else { path.split('/').collect() };
+    let parts: Vec<&str> = if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split('/').collect()
+    };
     let mut node = &router.dinamic_routes;
     let mut values: Vec<&str> = Vec::new();
     // (segmento `/*`, cuántos valores de `{param}` había, desde qué tramo empieza el resto)
@@ -89,10 +93,16 @@ fn params(segment: &Segment, values: &[&str], rest: Option<&str>) -> Params {
         .params
         .iter()
         .zip(values)
-        .map(|(name, value)| Param { name: name.clone(), value: value.to_string() })
+        .map(|(name, value)| Param {
+            name: name.clone(),
+            value: value.to_string(),
+        })
         .collect();
     if let Some(rest) = rest {
-        out.push(Param { name: WILDCARD_PARAM.into(), value: rest.to_string() });
+        out.push(Param {
+            name: WILDCARD_PARAM.into(),
+            value: rest.to_string(),
+        });
     }
     out
 }
@@ -168,8 +178,14 @@ mod tests {
     fn comodin_toma_el_resto() {
         let r = router();
         // 2 handlers: el middleware del grupo + el controller.
-        assert_eq!(find(&r, "GET", "/resources/js/Auth.js"), Some((2, kv(&[("*", "js/Auth.js")]))));
-        assert_eq!(find(&r, "GET", "/resources/css/a/b/c.css"), Some((2, kv(&[("*", "css/a/b/c.css")]))));
+        assert_eq!(
+            find(&r, "GET", "/resources/js/Auth.js"),
+            Some((2, kv(&[("*", "js/Auth.js")])))
+        );
+        assert_eq!(
+            find(&r, "GET", "/resources/css/a/b/c.css"),
+            Some((2, kv(&[("*", "css/a/b/c.css")])))
+        );
         assert_eq!(find(&r, "GET", "/resources"), Some((2, kv(&[("*", "")]))));
         assert_eq!(find(&r, "POST", "/resources/js/a.js"), None);
     }
@@ -177,7 +193,13 @@ mod tests {
     #[test]
     fn gana_el_comodin_mas_profundo() {
         let r = router();
-        assert_eq!(find(&r, "GET", "/resources/fixed/x.css"), Some((1, kv(&[("*", "x.css")]))));
-        assert_eq!(find(&r, "GET", "/resources/fixedx.css"), Some((2, kv(&[("*", "fixedx.css")]))));
+        assert_eq!(
+            find(&r, "GET", "/resources/fixed/x.css"),
+            Some((1, kv(&[("*", "x.css")])))
+        );
+        assert_eq!(
+            find(&r, "GET", "/resources/fixedx.css"),
+            Some((2, kv(&[("*", "fixedx.css")])))
+        );
     }
 }

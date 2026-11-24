@@ -301,7 +301,13 @@ impl Session {
         self.coll
             .delete_many(doc! { "user_id": user_id, "token_hash": { "$ne": hash_token(keep) } })
             .await
-            .map_err(|e| db_err("session::invalidate_user_except", "Failed to invalidate user sessions", e))?;
+            .map_err(|e| {
+                db_err(
+                    "session::invalidate_user_except",
+                    "Failed to invalidate user sessions",
+                    e,
+                )
+            })?;
         Ok(())
     }
 
@@ -317,7 +323,10 @@ impl Session {
             if let Some(e) = self.shard(token).read().unwrap().get(token) {
                 in_ram.insert(
                     e.id,
-                    (e.last_activity.load(Ordering::Relaxed), e.expires_at.load(Ordering::Relaxed)),
+                    (
+                        e.last_activity.load(Ordering::Relaxed),
+                        e.expires_at.load(Ordering::Relaxed),
+                    ),
                 );
             }
         }

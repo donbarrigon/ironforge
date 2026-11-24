@@ -38,12 +38,11 @@ pub(super) async fn serve_from(c: &mut Context, dir: &str, cache_control: &str) 
     c.set_header(header::ETAG, &etag)?;
     c.set_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")?;
 
-    let fresh = c
-        .r
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
+    let fresh =
+        c.r.headers()
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
     if fresh {
         return c.response_into(304, Bytes::new());
     }
@@ -62,7 +61,9 @@ fn safe_rel(rel: &str) -> Option<PathBuf> {
     for seg in rel.split('/') {
         let ok = !seg.is_empty()
             && !seg.starts_with('.')
-            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         if !ok {
             return None;
         }
@@ -95,16 +96,32 @@ mod tests {
 
     #[test]
     fn rutas_validas() {
-        assert_eq!(safe_rel("css/auth/login.css"), Some(PathBuf::from("css/auth/login.css")));
+        assert_eq!(
+            safe_rel("css/auth/login.css"),
+            Some(PathBuf::from("css/auth/login.css"))
+        );
         assert_eq!(safe_rel("js/auth.dart.js"), Some(PathBuf::from("js/auth.dart.js")));
-        assert_eq!(safe_rel("fonts/DMSans-Regular.ttf"), Some(PathBuf::from("fonts/DMSans-Regular.ttf")));
+        assert_eq!(
+            safe_rel("fonts/DMSans-Regular.ttf"),
+            Some(PathBuf::from("fonts/DMSans-Regular.ttf"))
+        );
     }
 
     #[test]
     fn rechaza_escapes_y_ocultos() {
         for bad in [
-            "", "/", "/etc/passwd", "../env.json", "css/../../env.json", "css//a.css", ".env", "css/.hidden.css",
-            "css/a b.css", "css\\a.css", "css/%2e%2e/a.css", "css/a.css/",
+            "",
+            "/",
+            "/etc/passwd",
+            "../env.json",
+            "css/../../env.json",
+            "css//a.css",
+            ".env",
+            "css/.hidden.css",
+            "css/a b.css",
+            "css\\a.css",
+            "css/%2e%2e/a.css",
+            "css/a.css/",
         ] {
             assert_eq!(safe_rel(bad), None, "{bad}");
         }

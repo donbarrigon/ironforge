@@ -184,7 +184,9 @@ impl Context {
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .and_then(multipart::boundary)
-            .ok_or_else(|| ForgeError::unsupported_media_type().message("expected multipart/form-data with boundary"))?;
+            .ok_or_else(|| {
+                ForgeError::unsupported_media_type().message("expected multipart/form-data with boundary")
+            })?;
         if self.content_length().is_some_and(|len| len > limits.total()) {
             return Err(ForgeError::payload_too_large().message("multipart body too large"));
         }

@@ -178,7 +178,10 @@ impl ODMongo {
 
         if res.matched_count == 0 {
             let msg = format!("Document [{}] not found", id);
-            log::warning(&msg, Some(json!({ "mod":"odm::update_fields","error": "res.matched_count == 0" })));
+            log::warning(
+                &msg,
+                Some(json!({ "mod":"odm::update_fields","error": "res.matched_count == 0" })),
+            );
             return Err(ForgeError::not_found().message(msg));
         }
         if res.modified_count > 0 {
@@ -529,7 +532,9 @@ fn set_path(doc: &mut Document, path: &str, value: Bson) -> Result<(), ForgeErro
             Ok(())
         }
         Some((head, rest)) => {
-            let entry = doc.entry(head.to_string()).or_insert_with(|| Bson::Document(Document::new()));
+            let entry = doc
+                .entry(head.to_string())
+                .or_insert_with(|| Bson::Document(Document::new()));
             match entry {
                 Bson::Document(sub) => set_path(sub, rest, value),
                 _ => Err(ForgeError::bad_request().message(format!("Field [{head}] is not a document"))),

@@ -324,11 +324,18 @@ fn gen_rule_check(self_expr: &Expr, field_ident: &Ident, json_name: &str, rule: 
         // es el valor buscado (al revés que `x.is_in(..)`). Se compara con
         // `==` para aceptar, por ejemplo, un `String` contra `&[&str]`.
         let Some(list) = args.first().filter(|_| args.len() == 1) else {
-            return syn::Error::new(method.span(), format!("`{rule_name}` recibe exactamente un argumento: la lista"))
-                .to_compile_error();
+            return syn::Error::new(
+                method.span(),
+                format!("`{rule_name}` recibe exactamente un argumento: la lista"),
+            )
+            .to_compile_error();
         };
         let found = quote! { (#list).iter().any(|item| *item == #self_expr.#field_ident) };
-        if rule_name == "is_in" { found } else { quote! { !(#found) } }
+        if rule_name == "is_in" {
+            found
+        } else {
+            quote! { !(#found) }
+        }
     } else if matches!(rule_name.as_str(), "min" | "max" | "gt" | "lt") {
         quote! {
             ::ironforge::validator::range::Range::#method(&#self_expr.#field_ident, #(#args),*)

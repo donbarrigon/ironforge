@@ -23,8 +23,8 @@ pub use handler::multipart::{KB, MB, Multipart, UploadLimits, UploadedFile};
 pub mod auth;
 pub use auth::auth::Auth;
 pub use auth::authenticable::Authenticatable;
-pub use auth::session::{Session, SessionInfo, session};
 pub use auth::csrf::{csrf, csrf_with, validate_csrf, validate_csrf_with};
+pub use auth::session::{Session, SessionInfo, session};
 
 pub mod db;
 pub use db::mongo_model::ODModel;
