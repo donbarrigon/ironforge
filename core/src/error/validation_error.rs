@@ -26,6 +26,7 @@ impl FieldError {
     }
 }
 
+#[derive(Default)]
 pub struct ValidationError {
     errors: Vec<FieldError>,                   // error de validación para un solo struct
     collection: Vec<(usize, ValidationError)>, // error de validación para una colección de structs
@@ -33,10 +34,7 @@ pub struct ValidationError {
 
 impl ValidationError {
     pub fn new() -> ValidationError {
-        ValidationError {
-            errors: Vec::new(),
-            collection: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Agrega un nuevo campo a la validación retorna la referencia mutable al FieldError creado o existente
@@ -74,12 +72,12 @@ impl ValidationError {
     }
 
     pub fn errors(&mut self, locale: String) -> Result<(), ForgeError> {
-        if self.errors.len() > 0 {
+        if !self.errors.is_empty() {
             self.translate(locale);
             return Err(ForgeError::unprocessable_entity().with_data(&*self));
         }
 
-        if self.collection.len() > 0 {
+        if !self.collection.is_empty() {
             for col in self.collection.iter_mut() {
                 col.1.translate(locale.clone());
             }
@@ -90,7 +88,7 @@ impl ValidationError {
     }
 
     pub fn has_errors(&self) -> bool {
-        self.errors.len() > 0 || self.collection.len() > 0
+        !self.errors.is_empty() || !self.collection.is_empty()
     }
 }
 
@@ -135,22 +133,22 @@ impl<'a> Serialize for CollectionEntry<'a> {
 }
 
 /// Dos formas posibles de salida:
-/// - Caso simple:     {"errors": {"campo1": [...], "campo2": [...]}}
-/// - Caso colección:  [{"index": 0, "errors": {...}}, {"index": 2, "errors": {...}}]
-/// - Sin nada:         {} (no debería llegar acá en la práctica -- errors()
-///                      corta antes con Ok(()) si no hay nada que reportar)
+/// - Caso simple: `{"errors": {"campo1": [...], "campo2": [...]}}`
+/// - Caso colección: `[{"index": 0, "errors": {...}}, {"index": 2, "errors": {...}}]`
+/// - Sin nada: `{}` (no debería llegar acá en la práctica -- `errors()`
+///   corta antes con `Ok(())` si no hay nada que reportar)
 impl Serialize for ValidationError {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        if self.errors.len() > 0 {
+        if !self.errors.is_empty() {
             let mut map = serializer.serialize_map(Some(1))?;
             map.serialize_entry("errors", &FieldMap(&self.errors))?;
             return map.end();
         }
 
-        if self.collection.len() > 0 {
+        if !self.collection.is_empty() {
             let mut seq = serializer.serialize_seq(Some(self.collection.len()))?;
             for (index, ve) in &self.collection {
                 seq.serialize_element(&CollectionEntry {

@@ -4,11 +4,21 @@ use hyper::StatusCode;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 // ─── ForgeError ─────────────────────────────────────────────────────────────
 
+/// Error del framework. Envuelve los datos en un `Box` para que ocupe solo
+/// un puntero (8 bytes) y `Result<T, ForgeError>` siga siendo pequeño en el
+/// camino feliz. Los campos se leen/escriben directo gracias a `Deref`/`DerefMut`
+/// (`e.status`, `e.message = ..`).
 #[derive(Debug, Clone, Serialize)]
-pub struct ForgeError {
+#[serde(transparent)]
+pub struct ForgeError(Box<ForgeErrorInner>);
+
+/// Datos de un [`ForgeError`]. Se accede a ellos a través del `Deref` de `ForgeError`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ForgeErrorInner {
     #[serde(serialize_with = "serialize_status")]
     pub status: StatusCode,
 
@@ -25,6 +35,20 @@ pub struct ForgeError {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+}
+
+impl Deref for ForgeError {
+    type Target = ForgeErrorInner;
+
+    fn deref(&self) -> &ForgeErrorInner {
+        &self.0
+    }
+}
+
+impl DerefMut for ForgeError {
+    fn deref_mut(&mut self) -> &mut ForgeErrorInner {
+        &mut self.0
+    }
 }
 
 impl fmt::Display for ForgeError {
@@ -131,16 +155,52 @@ impl ForgeError {
     pub const NOT_EXTENDED_MSG: &'static str = "Not Extended";
     pub const NETWORK_AUTHENTICATION_REQUIRED_MSG: &'static str = "Network Authentication Required";
 
-    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    // ─── Constructores base ───────────────────────────────────────────────────
+
+    /// Crea un error a partir de un status y un mensaje. Es la base de todos
+    /// los constructores por status (`internal()`, `not_found()`, ...).
+    /// El stack se genera solo si la app está en modo debug.
+    pub fn from_status(status: StatusCode, message: impl Into<String>) -> Self {
+        let stack = if env().app.debug { get_stack() } else { String::new() };
+        Self::new_unchecked(status, message, "ForgeError", stack, None, None)
+    }
+
+    /// Crea un error con todos sus campos.
+    /// Si la app no está en modo debug descarta `stack` y `cause`, igual que
+    /// hacen los constructores por status y `caused_by`.
+    pub fn new(
+        status: StatusCode,
+        message: impl Into<String>,
+        name: impl Into<String>,
+        stack: impl Into<String>,
+        cause: Option<Value>,
+        data: Option<Value>,
+    ) -> Self {
         let debug = env().app.debug;
-        Self {
+        let stack = if debug { stack.into() } else { String::new() };
+        let cause = if debug { cause } else { None };
+        Self::new_unchecked(status, message, name, stack, cause, data)
+    }
+
+    /// Crea un error con todos sus campos tal cual, sin validar el modo debug:
+    /// `stack` y `cause` se conservan siempre. No lee `env()`, así que sirve
+    /// antes de `config::init` o para reconstruir un error ya serializado.
+    pub fn new_unchecked(
+        status: StatusCode,
+        message: impl Into<String>,
+        name: impl Into<String>,
+        stack: impl Into<String>,
+        cause: Option<Value>,
+        data: Option<Value>,
+    ) -> Self {
+        Self(Box::new(ForgeErrorInner {
             status,
             message: message.into(),
-            name: "ForgeError".into(),
-            stack: if debug { get_stack() } else { String::new() },
-            cause: None,
-            data: None,
-        }
+            name: name.into(),
+            stack: stack.into(),
+            cause,
+            data,
+        }))
     }
 
     // ─── Builder ──────────────────────────────────────────────────────────────
@@ -168,121 +228,121 @@ impl ForgeError {
     // ─── 4xx Client Errors ───────────────────────────────────────────────────
 
     pub fn bad_request() -> Self {
-        Self::new(Self::BAD_REQUEST, Self::BAD_REQUEST_MSG)
+        Self::from_status(Self::BAD_REQUEST, Self::BAD_REQUEST_MSG)
     }
 
     pub fn unauthorized() -> Self {
-        Self::new(Self::UNAUTHORIZED, Self::UNAUTHORIZED_MSG)
+        Self::from_status(Self::UNAUTHORIZED, Self::UNAUTHORIZED_MSG)
     }
 
     pub fn payment_required() -> Self {
-        Self::new(Self::PAYMENT_REQUIRED, Self::PAYMENT_REQUIRED_MSG)
+        Self::from_status(Self::PAYMENT_REQUIRED, Self::PAYMENT_REQUIRED_MSG)
     }
 
     pub fn forbidden() -> Self {
-        Self::new(Self::FORBIDDEN, Self::FORBIDDEN_MSG)
+        Self::from_status(Self::FORBIDDEN, Self::FORBIDDEN_MSG)
     }
 
     pub fn not_found() -> Self {
-        Self::new(Self::NOT_FOUND, Self::NOT_FOUND_MSG)
+        Self::from_status(Self::NOT_FOUND, Self::NOT_FOUND_MSG)
     }
 
     pub fn method_not_allowed() -> Self {
-        Self::new(Self::METHOD_NOT_ALLOWED, Self::METHOD_NOT_ALLOWED_MSG)
+        Self::from_status(Self::METHOD_NOT_ALLOWED, Self::METHOD_NOT_ALLOWED_MSG)
     }
 
     pub fn not_acceptable() -> Self {
-        Self::new(Self::NOT_ACCEPTABLE, Self::NOT_ACCEPTABLE_MSG)
+        Self::from_status(Self::NOT_ACCEPTABLE, Self::NOT_ACCEPTABLE_MSG)
     }
 
     pub fn proxy_authentication_required() -> Self {
-        Self::new(
+        Self::from_status(
             Self::PROXY_AUTHENTICATION_REQUIRED,
             Self::PROXY_AUTHENTICATION_REQUIRED_MSG,
         )
     }
 
     pub fn request_timeout() -> Self {
-        Self::new(Self::REQUEST_TIMEOUT, Self::REQUEST_TIMEOUT_MSG)
+        Self::from_status(Self::REQUEST_TIMEOUT, Self::REQUEST_TIMEOUT_MSG)
     }
 
     pub fn conflict() -> Self {
-        Self::new(Self::CONFLICT, Self::CONFLICT_MSG)
+        Self::from_status(Self::CONFLICT, Self::CONFLICT_MSG)
     }
 
     pub fn gone() -> Self {
-        Self::new(Self::GONE, Self::GONE_MSG)
+        Self::from_status(Self::GONE, Self::GONE_MSG)
     }
 
     pub fn length_required() -> Self {
-        Self::new(Self::LENGTH_REQUIRED, Self::LENGTH_REQUIRED_MSG)
+        Self::from_status(Self::LENGTH_REQUIRED, Self::LENGTH_REQUIRED_MSG)
     }
 
     pub fn precondition_failed() -> Self {
-        Self::new(Self::PRECONDITION_FAILED, Self::PRECONDITION_FAILED_MSG)
+        Self::from_status(Self::PRECONDITION_FAILED, Self::PRECONDITION_FAILED_MSG)
     }
 
     pub fn payload_too_large() -> Self {
-        Self::new(Self::PAYLOAD_TOO_LARGE, Self::PAYLOAD_TOO_LARGE_MSG)
+        Self::from_status(Self::PAYLOAD_TOO_LARGE, Self::PAYLOAD_TOO_LARGE_MSG)
     }
 
     pub fn uri_too_long() -> Self {
-        Self::new(Self::URI_TOO_LONG, Self::URI_TOO_LONG_MSG)
+        Self::from_status(Self::URI_TOO_LONG, Self::URI_TOO_LONG_MSG)
     }
 
     pub fn unsupported_media_type() -> Self {
-        Self::new(Self::UNSUPPORTED_MEDIA_TYPE, Self::UNSUPPORTED_MEDIA_TYPE_MSG)
+        Self::from_status(Self::UNSUPPORTED_MEDIA_TYPE, Self::UNSUPPORTED_MEDIA_TYPE_MSG)
     }
 
     pub fn range_not_satisfiable() -> Self {
-        Self::new(Self::RANGE_NOT_SATISFIABLE, Self::RANGE_NOT_SATISFIABLE_MSG)
+        Self::from_status(Self::RANGE_NOT_SATISFIABLE, Self::RANGE_NOT_SATISFIABLE_MSG)
     }
 
     pub fn expectation_failed() -> Self {
-        Self::new(Self::EXPECTATION_FAILED, Self::EXPECTATION_FAILED_MSG)
+        Self::from_status(Self::EXPECTATION_FAILED, Self::EXPECTATION_FAILED_MSG)
     }
 
     pub fn im_a_teapot() -> Self {
-        Self::new(Self::IM_A_TEAPOT, Self::IM_A_TEAPOT_MSG)
+        Self::from_status(Self::IM_A_TEAPOT, Self::IM_A_TEAPOT_MSG)
     }
 
     pub fn misdirected_request() -> Self {
-        Self::new(Self::MISDIRECTED_REQUEST, Self::MISDIRECTED_REQUEST_MSG)
+        Self::from_status(Self::MISDIRECTED_REQUEST, Self::MISDIRECTED_REQUEST_MSG)
     }
 
     pub fn unprocessable_entity() -> Self {
-        Self::new(Self::UNPROCESSABLE_ENTITY, Self::UNPROCESSABLE_ENTITY_MSG)
+        Self::from_status(Self::UNPROCESSABLE_ENTITY, Self::UNPROCESSABLE_ENTITY_MSG)
     }
 
     pub fn locked() -> Self {
-        Self::new(Self::LOCKED, Self::LOCKED_MSG)
+        Self::from_status(Self::LOCKED, Self::LOCKED_MSG)
     }
 
     pub fn failed_dependency() -> Self {
-        Self::new(Self::FAILED_DEPENDENCY, Self::FAILED_DEPENDENCY_MSG)
+        Self::from_status(Self::FAILED_DEPENDENCY, Self::FAILED_DEPENDENCY_MSG)
     }
 
     pub fn upgrade_required() -> Self {
-        Self::new(Self::UPGRADE_REQUIRED, Self::UPGRADE_REQUIRED_MSG)
+        Self::from_status(Self::UPGRADE_REQUIRED, Self::UPGRADE_REQUIRED_MSG)
     }
 
     pub fn precondition_required() -> Self {
-        Self::new(Self::PRECONDITION_REQUIRED, Self::PRECONDITION_REQUIRED_MSG)
+        Self::from_status(Self::PRECONDITION_REQUIRED, Self::PRECONDITION_REQUIRED_MSG)
     }
 
     pub fn too_many_requests() -> Self {
-        Self::new(Self::TOO_MANY_REQUESTS, Self::TOO_MANY_REQUESTS_MSG)
+        Self::from_status(Self::TOO_MANY_REQUESTS, Self::TOO_MANY_REQUESTS_MSG)
     }
 
     pub fn request_header_fields_too_large() -> Self {
-        Self::new(
+        Self::from_status(
             Self::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Self::REQUEST_HEADER_FIELDS_TOO_LARGE_MSG,
         )
     }
 
     pub fn unavailable_for_legal_reasons() -> Self {
-        Self::new(
+        Self::from_status(
             Self::UNAVAILABLE_FOR_LEGAL_REASONS,
             Self::UNAVAILABLE_FOR_LEGAL_REASONS_MSG,
         )
@@ -291,47 +351,47 @@ impl ForgeError {
     // ─── 5xx Server Errors ───────────────────────────────────────────────────
 
     pub fn internal() -> Self {
-        Self::new(Self::INTERNAL_SERVER_ERROR, Self::INTERNAL_SERVER_ERROR_MSG)
+        Self::from_status(Self::INTERNAL_SERVER_ERROR, Self::INTERNAL_SERVER_ERROR_MSG)
     }
 
     pub fn not_implemented() -> Self {
-        Self::new(Self::NOT_IMPLEMENTED, Self::NOT_IMPLEMENTED_MSG)
+        Self::from_status(Self::NOT_IMPLEMENTED, Self::NOT_IMPLEMENTED_MSG)
     }
 
     pub fn bad_gateway() -> Self {
-        Self::new(Self::BAD_GATEWAY, Self::BAD_GATEWAY_MSG)
+        Self::from_status(Self::BAD_GATEWAY, Self::BAD_GATEWAY_MSG)
     }
 
     pub fn service_unavailable() -> Self {
-        Self::new(Self::SERVICE_UNAVAILABLE, Self::SERVICE_UNAVAILABLE_MSG)
+        Self::from_status(Self::SERVICE_UNAVAILABLE, Self::SERVICE_UNAVAILABLE_MSG)
     }
 
     pub fn gateway_timeout() -> Self {
-        Self::new(Self::GATEWAY_TIMEOUT, Self::GATEWAY_TIMEOUT_MSG)
+        Self::from_status(Self::GATEWAY_TIMEOUT, Self::GATEWAY_TIMEOUT_MSG)
     }
 
     pub fn http_version_not_supported() -> Self {
-        Self::new(Self::HTTP_VERSION_NOT_SUPPORTED, Self::HTTP_VERSION_NOT_SUPPORTED_MSG)
+        Self::from_status(Self::HTTP_VERSION_NOT_SUPPORTED, Self::HTTP_VERSION_NOT_SUPPORTED_MSG)
     }
 
     pub fn variant_also_negotiates() -> Self {
-        Self::new(Self::VARIANT_ALSO_NEGOTIATES, Self::VARIANT_ALSO_NEGOTIATES_MSG)
+        Self::from_status(Self::VARIANT_ALSO_NEGOTIATES, Self::VARIANT_ALSO_NEGOTIATES_MSG)
     }
 
     pub fn insufficient_storage() -> Self {
-        Self::new(Self::INSUFFICIENT_STORAGE, Self::INSUFFICIENT_STORAGE_MSG)
+        Self::from_status(Self::INSUFFICIENT_STORAGE, Self::INSUFFICIENT_STORAGE_MSG)
     }
 
     pub fn loop_detected() -> Self {
-        Self::new(Self::LOOP_DETECTED, Self::LOOP_DETECTED_MSG)
+        Self::from_status(Self::LOOP_DETECTED, Self::LOOP_DETECTED_MSG)
     }
 
     pub fn not_extended() -> Self {
-        Self::new(Self::NOT_EXTENDED, Self::NOT_EXTENDED_MSG)
+        Self::from_status(Self::NOT_EXTENDED, Self::NOT_EXTENDED_MSG)
     }
 
     pub fn network_authentication_required() -> Self {
-        Self::new(
+        Self::from_status(
             Self::NETWORK_AUTHENTICATION_REQUIRED,
             Self::NETWORK_AUTHENTICATION_REQUIRED_MSG,
         )
