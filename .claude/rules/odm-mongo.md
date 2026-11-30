@@ -11,6 +11,9 @@ paths:
   - Métodos de instancia/estáticos que delegan en `odm()?`: `create`, `update`, `update_fields`, `save`, `replace`, `delete`, `*_getting_previous`, `get_by_id`, `get_by_hex_id`, `get_all`, `find`, `exists`, `create_many`, `update_many`.
   - `ODModelCollection` para `Vec<T>`: `create` usa `insert_many` con hooks; el resto va uno a uno (pendiente: bulkWrite).
 - `mongo_find.rs` → builder `ODMFind<T, U = T>` (filter, skip, limit, sort, projection). `U` permite proyectar a otro tipo.
+- `trash_model.rs` → `Trash` (colección `trash`): soft delete moviendo el documento completo (`data: Document`). `send(model)`, `recovery::<T>(coll, id)` (reinserta con su `_id` original), `destroy(coll, id)`, `take::<T>(coll, id)` (saca sin reinsertar). Índice único `collection,collection_id`.
+- `history_model.rs` → `History` + `ActionType` (colección `history`). `record::<A: Authenticatable>(c, ..)` y `record_with_user(user_id, ..)`; nunca fallan hacia afuera, solo loguean.
+- `trash_migration.rs` / `history_migration.rs` → `*_migration_up()` / `*_migration_down()` devuelven `Result<Schema, ForgeError>` para que la migración de la app solo las llame.
 
 ## Reglas
 

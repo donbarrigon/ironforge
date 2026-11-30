@@ -27,7 +27,9 @@ pub use auth::csrf::{csrf, csrf_with, validate_csrf, validate_csrf_with};
 pub use auth::session::{Session, SessionInfo, session};
 
 pub mod db;
+pub use db::history_model::{ActionType, History};
 pub use db::mongo_model::ODModel;
+pub use db::trash_model::Trash;
 
 pub mod migration;
 

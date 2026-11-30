@@ -41,3 +41,14 @@ impl<T: Validator> Validator for Vec<T> {
         Ok(())
     }
 }
+
+/// Un campo opcional se valida solo si viene: `profile => [nested()]` con
+/// `profile: Option<ProfileInput>`.
+impl<T: Validator> Validator for Option<T> {
+    fn validate(&mut self, c: &mut Context) -> Result<(), ValidationError> {
+        match self {
+            Some(inner) => inner.validate(c),
+            None => Ok(()),
+        }
+    }
+}

@@ -13,6 +13,8 @@
 //                   !empty().msg("la edad no puede estar vacía"),
 //                   !between(18, 62).msg("la edad debe estar entre 18 y 62"),
 //               ],
+//               profile => [ nested() ],          // struct que implementa Validator
+//               items => [ min(1), nested() ],    // Vec<T> u Option<T> también
 //           }
 //       }
 //   }
@@ -65,6 +67,11 @@
 //   }
 //
 // Decisiones importantes:
+//
+// - `nested()` no es una regla: llama `validate` del campo (que debe
+//   implementar `Validator`: un struct, `Vec<T>` u `Option<T>`) y mueve sus
+//   errores con claves planas: `profile.city`, `items.0.sku`,
+//   `items.0.address.city`. Una macro no ve tipos, por eso se marca a mano.
 //
 // - Las rutas del código generado son absolutas (`::ironforge::...`)
 //   porque `crate::` dentro de una proc-macro se resuelve en el crate
@@ -227,7 +234,10 @@ pub fn rules_impl(input: TokenStream) -> TokenStream {
         fields,
     } = parse_macro_input!(input as RulesInput);
 
-    let field_blocks: Vec<TokenStream2> = fields.iter().map(|field| gen_field_block(&self_expr, field)).collect();
+    let field_blocks: Vec<TokenStream2> = fields
+        .iter()
+        .map(|field| gen_field_block(&self_expr, &ctx_expr, field))
+        .collect();
 
     // La expresión resultante es un `Result<(), ValidationError>`:
     // - los `use` traen a scope (solo dentro de este bloque) los traits de
@@ -267,7 +277,7 @@ pub fn rules_impl(input: TokenStream) -> TokenStream {
     expanded.into()
 }
 
-fn gen_field_block(self_expr: &Expr, field: &FieldBlock) -> TokenStream2 {
+fn gen_field_block(self_expr: &Expr, ctx_expr: &Expr, field: &FieldBlock) -> TokenStream2 {
     let field_ident = &field.field_ident;
     let json_name: String = field
         .json_name
@@ -275,10 +285,32 @@ fn gen_field_block(self_expr: &Expr, field: &FieldBlock) -> TokenStream2 {
         .map(|lit| lit.value())
         .unwrap_or_else(|| field_ident.to_string());
 
+    let is_nested = |rule: &&RuleCall| rule.method == "nested";
     let rule_checks: Vec<TokenStream2> = field
         .rules
         .iter()
+        .filter(|rule| !is_nested(rule))
         .map(|rule| gen_rule_check(self_expr, field_ident, &json_name, rule))
+        .collect();
+
+    // `nested()`: valida el campo con su propio `Validator` y aplana sus
+    // errores bajo `json_name.`.
+    let nested: Vec<TokenStream2> = field
+        .rules
+        .iter()
+        .filter(is_nested)
+        .take(1)
+        .map(|rule| {
+            if rule.negated || !rule.args.is_empty() || rule.msg.is_some() {
+                return syn::Error::new(rule.method.span(), "`nested()` no lleva argumentos, `!` ni `.msg`")
+                    .to_compile_error();
+            }
+            quote! {
+                if let Err(ve) = ::ironforge::validator::Validator::validate(&mut #self_expr.#field_ident, #ctx_expr) {
+                    err.push_nested(#json_name, ve);
+                }
+            }
+        })
         .collect();
 
     // Los mensajes se acumulan primero en `msgs`, y el campo solo se
@@ -295,6 +327,7 @@ fn gen_field_block(self_expr: &Expr, field: &FieldBlock) -> TokenStream2 {
                     fe.push(m);
                 }
             }
+            #(#nested)*
         }
     }
 }

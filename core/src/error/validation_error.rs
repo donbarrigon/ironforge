@@ -51,6 +51,19 @@ impl ValidationError {
         self.push_field(field).push((message, placeholders));
     }
 
+    /// Mueve los errores de un struct anidado a este, con la clave
+    /// `prefijo.campo`. Los de una colección (`Vec<T>`) quedan como
+    /// `prefijo.0.campo`, y así en cualquier nivel: `items.0.address.city`.
+    pub fn push_nested(&mut self, prefix: &str, nested: ValidationError) {
+        for fe in nested.errors {
+            let field = format!("{prefix}.{}", fe.field);
+            self.push_field(field).messages.extend(fe.messages);
+        }
+        for (i, ve) in nested.collection {
+            self.push_nested(&format!("{prefix}.{i}"), ve);
+        }
+    }
+
     /// Agrega un nuevo error a la colección de errores
     pub fn push_error(&mut self, i: usize, ve: ValidationError) {
         self.collection.push((i, ve));
@@ -161,5 +174,34 @@ impl Serialize for ValidationError {
 
         let map = serializer.serialize_map(Some(0))?;
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(ve: &ValidationError) -> Vec<&str> {
+        ve.errors.iter().map(|e| e.field.as_str()).collect()
+    }
+
+    #[test]
+    fn push_nested_aplana_niveles_y_colecciones() {
+        let mut address = ValidationError::new();
+        address.push("city".into(), "required".into(), vec![]);
+
+        let mut item = ValidationError::new();
+        item.push("sku".into(), "required".into(), vec![]);
+        item.push_nested("address", address);
+
+        let mut items = ValidationError::new();
+        items.push_error(2, item);
+
+        let mut root = ValidationError::new();
+        root.push("name".into(), "required".into(), vec![]);
+        root.push_nested("items", items);
+
+        assert_eq!(keys(&root), ["name", "items.2.sku", "items.2.address.city"]);
+        assert!(root.collection.is_empty());
     }
 }
