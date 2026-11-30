@@ -1,4 +1,4 @@
-pub use ironforge_macros::{controller, router_build};
+pub use ironforge_macros::{controller, router_build, rules};
 
 pub mod server;
 pub use server::Server;
