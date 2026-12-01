@@ -322,4 +322,33 @@ impl Context {
     pub fn get_param_or<'a>(&'a self, name: &str, default: &'a str) -> &'a str {
         self.get_param(name).unwrap_or(default)
     }
+
+    /// Valor del query string (`?name=valor`), ya decodificado.
+    pub fn get_query(&self, name: &str) -> Option<String> {
+        let raw = self.r.uri().query()?;
+        serde_urlencoded::from_str::<Vec<(String, String)>>(raw)
+            .ok()?
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+
+    /// Como `get_query`, pero 400 si no viene.
+    pub fn require_query(&self, name: &str) -> Result<String, ForgeError> {
+        self.get_query(name)
+            .ok_or_else(|| ForgeError::bad_request().message(format!("missing query `{name}`")))
+    }
+
+    /// Todo el query string deserializado en `T` (400 si no encaja).
+    pub fn query<T: DeserializeOwned>(&self) -> Result<T, ForgeError> {
+        serde_urlencoded::from_str(self.r.uri().query().unwrap_or(""))
+            .map_err(|e| ForgeError::bad_request().message("Invalid query").caused_by(e))
+    }
+
+    /// El `?id=` de las rutas estáticas del API como `ObjectId`: 400 si
+    /// falta, 404 si no es un id válido.
+    pub fn query_id(&self) -> Result<mongodb::bson::oid::ObjectId, ForgeError> {
+        let id = self.require_query("id")?;
+        mongodb::bson::oid::ObjectId::parse_str(&id).map_err(|_| ForgeError::not_found())
+    }
 }
