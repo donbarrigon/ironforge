@@ -14,6 +14,7 @@ paths:
 - `trash_model.rs` → `Trash` (colección `trash`): soft delete moviendo el documento completo (`data: Document`). `send(model)`, `recovery::<T>(coll, id)` (reinserta con su `_id` original), `destroy(coll, id)`, `take::<T>(coll, id)` (saca sin reinsertar). Índice único `collection,collection_id`.
 - `history_model.rs` → `History` + `ActionType` (colección `history`). `record::<A: Authenticatable>(c, ..)` y `record_with_user(user_id, ..)`; nunca fallan hacia afuera, solo loguean.
 - `trash_migration.rs` / `history_migration.rs` → `*_migration_up()` / `*_migration_down()` devuelven `Result<Schema, ForgeError>` para que la migración de la app solo las llame.
+- `helpers.rs` → funciones sueltas por nombre de colección (sin modelo), re-exportadas en `ironforge::db`: `insert_one/insert_many/update_one/update_many/delete_one/delete_many`. `update_*` envuelve en `$set` si el doc no trae operadores.
 
 ## Reglas
 
